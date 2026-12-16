@@ -1,79 +1,80 @@
-# unreal-agent++
+# unreal-agent · divebar
 
-I, staccoverflow, spent an awful lot of time and patience on OpenZoo. It turned out untenable because the peanut gallery is insufferable, and so this is unreal-agent++ ([openzoo.fun](https://openzoo.fun) retained for nostalgia). Most of this tech ain't mine. It's [unreal-agent](https://github.com/unreallabsai/unreal-agent)'s and [anoversizedmoosewithsocks](https://github.com/AnOversizedMooseWithSocks)'s.
+**Your Mac, hands-free — and hands-on.** One local control plane for multi-screen, multi-lane computer use: quadrants become lanes, the screen becomes the window, a model becomes the operator, and every action executes through the real desktop protocol.
 
-It doesn't matter how rich you are. If you use AI, frontier models are 70–80% cheaper, dollar for dollar. It's like 5x as cheap. Or you get 5x the use out of the same dollar.
+> Think it. Say it. It clicks, types, draws, speaks, and reports back. No browser tabs, no copy-paste, no "I can't see your screen."
 
-An async-first agent harness from Unreal Labs.
+```sh
+curl -fsSL https://github.com/staccDOTsol/unreal-agent/releases/latest/download/install.sh | sh
+# or straight from source:
+go build -o ~/.local/bin/divebar ./cmd/divebar
+divebar go      # gateway + lanes up
+divebar         # 60-second setup wizard
+```
 
-- [harness/](harness/) — the library.
-- [cmd/](cmd/) — executables that use the library.
-- [benchmarks/](benchmarks/) — benchmark runners.
+## Why divebar
 
-## Glossary
+- **Fast by default.** Startup is <50 ms of sync work; everything else (SSH probe, CLI smoke tests, model discovery) runs async in the background and caches.
+- **Real computer use.** `divebar cu obs/click/type/draw/agent` drives the actual screen with near-realtime feedback (click round-trip ~60 ms): screenshot → OCR → decide → act → see the result.
+- **Multi-lane, multi-screen, multi-machine.** Every display — physical, remote (LAN SSH), or virtual (spin up at will) — splits into 4 quadrants. One logical lane per quadrant. One window, one writer.
+- **Agentic, not autonomous.** The agent drives; the engine executes and feeds results back. Point it at a goal or drive it a call at a time.
+- **Talks and listens.** Local STT (whisper large-v3-turbo, noise-gated, fan-proof), local LLM first for snappy answers, TTS back through the session.
+- **Coordinates.** Cairn fact/intent/hint graph + pi workers behind the gateway for multi-agent swarms; one worker per lane.
+- **Remote ink.** Draw on the other Mac too: `RemoteInk` overlay deployed over SSH, mirrored strokes from the engine.
+- **No vendor lock-in.** DeepSeek, OpenRouter, Anthropic, OpenAI, Ollama, llama-server, local GGUFs — pick per machine, toggle local/remote inference.
 
-- **Input**: an event with a caller-supplied globally unique ID that remains
-  stable across redeliveries.
-- **Inbox**: session-scoped, in-memory deduplication of external, control, and
-  crash inputs.
-- **Session**: append-only persisted history that can be forked.
-- **LLM turn**: the coordinator-managed sequence around one logical LLM request.
-- **Tool**: a capability described by a schema and bound to a translator.
-- **Tool call**: a model-produced request to use a tool.
-- **Tool translator**: validates a tool call and translates it into one or more
-  operations. It runs synchronously on the coordinator's event loop and must not
-  perform I/O or suspend the loop.
-- **Tool call status**: the translation outcome: a validation error or references
-  to submitted operations. Operation execution state is tracked separately;
-  the translator formats these into a model-facing result.
-- **Operation**: a serializable description of work produced by a tool translator
-  for asynchronous execution. Implementations are encouraged to use the available
-  [primitives](harness/primitives/).
+## Feature matrix
 
-## Components
+| Area | What you get |
+|---|---|
+| **CLI** | `divebar setup/install/go`, `do`, `listen`, `swarm` (Cairn), `lanes`, `gateway`, `preflight`, `topology`, `cu`, `config`, `providers`, `remote` |
+| **Config** | Single source of truth `~/.unreal-agent/config.json` — coalesced & migrated on every startup; `divebar config set …` for everything |
+| **Preflight sus** | Async startup audit: SSH hosts (deduped by resolved hostname, Unix+PowerShell), CLI install/config/smoke matrix (`pi`, `opencode`, `hermes`, `claude`, `codex`, `goose` + 17 detected CLIs), model server coverage (`8088` 9B, `8877` ASR, `8484` gateway, `11434` Ollama); 600 s memo |
+| **Lanes** | 4 quadrants per display, virtual displays on demand, remote displays over SSH, per-turn picking (explicit → pointer 250 ms cache → main Q0), writer lock for click/insert/plan |
+| **Topology** | One window id; window→quadrant placement (`skywindows`), `/api/topology`, `/api/windows`, `/api/pick` by window |
+| **Governor** | 60 s prune commands, 5 min disk headroom check, 30 min purge stale `/tmp` + trim logs, layout-change frame freeing; `/api/gov` |
+| **Computer use** | `/obs` (screenshot+OCR+windows), `/act` (click/type/press/scroll/drag/draw/ink/drawtext/label/fill/erase/clear/inspect/sleep), `/agent` (observe→decide→act loop, gateway deepseek planner + local 9B fallback) |
+| **Voice** | Mic RTP → Ogg → denoise → whisper large-v3-turbo (confidence-gated, silence-padded) → fast answer → multi-line ink text → TTS; echo guard, fan/ambient filter |
+| **Skydive hijack** | `cmd/skyengine`: local realtime backend over TLS — session variants, prompt/answer, ink canvas (`pen`/`text1`/`eraser`/`selection`/`clear`), labels, TTS, command results; full wire matrix in `docs/SKY_HIJACK.md` |
+| **Remote Macs** | `divebar remote deploy <host>` installs `screencontroller` + `RemoteInk` overlay over LAN/Tailscale SSH; ink strokes mirrored |
+| **Cairn swarm** | Fact/intent/hint blackboard, workers = quadrants × displays; `divebar swarm <goal>`; server+dispatcher config derived from unified config |
+| **Releases** | Signed + notarized macOS builds, Linux/Windows binaries, `install.sh`, `SHA256SUMS` via GitHub Actions |
 
-| Component | Responsibility |
-| --- | --- |
-| Session inbox | Volatile, session-scoped input idempotency. |
-| Coordinator | Persist accepted inputs, run LLM turns, resolve tool translators through the registry, and dispatch committed operations. |
-| Session store | Persist canonical session history and operation state; support recovery and forks; atomically record tool-call status with operations. |
-| Context builder | Statefully assemble model input in memory. Return the model input together with a record of anything omitted, truncated, or compacted. Perform no I/O and accept no persistence dependencies. |
-| LLM Adapter | Send prepared model input to a provider and return a normalized completed response. Own authentication, cancellation, and provider errors. |
-| Tool registry | Own the fixed Bash, ViewImage, and skill-use definitions and their translators; expose the host-selected set. |
-| Tool translator | Validate a tool call and produce its status and operations. Format a recorded call status and prepared operation output into model results. Perform no I/O. |
-| Operation manager | Actor runtime for durable operations. The local implementation is swappable. |
+## Quickstart
 
-## Extending the harness
+```sh
+divebar                      # wizard: provider, key, model, topology
+divebar go                   # gateway :8484 + lanes :8494
+divebar preflight            # instant cached sus, refreshes in background
+divebar topology             # window / displays / quadrants / lanes
+divebar cu obs               # see the screen (OCR + windows)
+divebar cu click 500 330     # click it (feedback: succeeded, ~ms)
+divebar cu agent "draw a red heart on the right and write hi at the top" 
+divebar swarm "research X"   # Cairn multi-agent coordination
+```
 
-Harness components are composable, and alternative implementations of their interfaces are encouraged.
+The hijacked Skydive engine lives in `cmd/skyengine`; its admin API (`127.0.0.1:8599`) and UAT (`hack/skydive/uat.sh`, fast-fail, 22 checks) keep it honest.
 
-We intend to preserve these invariants:
+## Docs
 
-- Session-store items are serializable, and the storage format is versioned.
-- We'll do our best to maintain backwards compatibility for sessions.
-  An unsupported session version will always cause an explicit error on resume.
-- Operations are versioned and always serializable.
+- [`docs/SKY_HIJACK.md`](docs/SKY_HIJACK.md) — Skydive wire protocol, ink/command payload matrix, voice pipeline
+- [`docs/TOPOLOGY_AND_ROUTING.md`](docs/TOPOLOGY_AND_ROUTING.md) — 2/4/2 topology, picking cadence, resource policy, config coalescing, preflight
+- `hack/skydive/` — E2E UAT + AX/OCR helpers
 
-For example, a proxy operations manager can send serialized operations to a
-local operations manager running in a process inside a remote sandbox, allowing
-tools to execute there.
+## Repo map
 
+```
+cmd/divebar              CLI + gateway + lanes + coordinator + remote deploy + preflight
+cmd/skyengine            Skydive realtime hijack engine (manager/standalone)
+internal/lanes           quadrants, lanes, topology, picking, governor, remote screens
+internal/preflight       async startup sus (SSH + CLIs + models)
+internal/remotes         SSH probes, tunnels, remote capture
+internal/screencontroller loopback screen-capture service for LAN Macs
+internal/cairncfg        Cairn runtime derivation from unified config
+internal/gateway         OpenAI-compatible gateway (providers, model selection)
+internal/settings        unified config + migration
+third_party/cairn        vendored Cairn state-space engine
+hack/skydive             hijack UAT + tools (ocr/windows/ax)
+```
 
-## Monorepo layout (coordination + hijack)
-
-- `cmd/divebar` — CLI: gateway/lanes/coordinator, `swarm` (Cairn), `preflight`
-  (async startup sus), `remote deploy` (screencontroller over LAN SSH),
-  `topology`, `config`.
-- `cmd/skyengine` — Skydive realtime hijack engine (local MITM backend; ink drawing,
-  label, TTS, computer commands; reads the unified config).
-- `internal/settings` — single source of truth `~/.unreal-agent/config.json`
-  (coalesced/migrated on every startup).
-- `internal/preflight` — quick SSH+CLI+model sus with async background refresh.
-- `internal/lanes` — quadrants/one-window lanes, per-turn picking, writer lock,
-  resource governor (60 s / 5 min / 30 min cadences).
-- `internal/cairncfg` — derives Cairn port/dispatch/pi config from unified config.
-- `internal/remotes`, `internal/screencontroller` — SSH machinery + loopback
-  capture service deployed to LAN Macs.
-- `hack/skydive` — hijack UAT (`uat.sh`, fast-fail, ~20 s) + helper tools.
-- `docs/SKY_HIJACK.md`, `docs/TOPOLOGY_AND_ROUTING.md` — protocol findings, 2/4/2
-  topology spec, picking cadence, resource policy, config coalescing.
+**One window. Two checkpoints. Four quadrants per display. Two physical displays minimum. Zero tabs.**
