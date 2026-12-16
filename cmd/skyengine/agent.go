@@ -247,7 +247,13 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 		}
 		act := extractActionJSON(reply)
 		if act == nil {
-			history = append(history, fmt.Sprintf("step %d: unparseable reply %q", step+1, truncRunes(reply, 80)))
+			// model answered in prose instead of a tool call: treat as final answer
+			if strings.TrimSpace(reply) != "" && !strings.Contains(reply, "{") {
+				answers = append(answers, strings.TrimSpace(reply))
+				history = append(history, "final answer (prose)")
+			} else {
+				history = append(history, fmt.Sprintf("step %d: unparseable reply %q", step+1, truncRunes(reply, 80)))
+			}
 			break
 		}
 		tool, _ := act["tool"].(string)

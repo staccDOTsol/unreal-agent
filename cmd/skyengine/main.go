@@ -1684,12 +1684,17 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// by the UAT harness, or SKY_AGENT_OFF=1).
 	wantAgent := false
 	agentPrompt := prompt
+	lowPrompt := strings.ToLower(strings.TrimSpace(prompt))
 	if answer == "" && dc != nil && os.Getenv("SKY_AGENT_OFF") != "1" {
-		low := strings.ToLower(strings.TrimSpace(prompt))
-		if strings.HasPrefix(low, "/agent ") {
+		// Agentic computer-use loop only for imperative / screen-directed
+		// requests. Plain questions (maths, fun facts, trivia) are answered
+		// directly by the model so they always get a real reply fast.
+		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open the|launch|select|focus|literally|do it|go ahead|use the tool|computer use|anything|anywhere|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
+		wantAgent = actionRE.MatchString(lowPrompt)
+		if strings.HasPrefix(lowPrompt, "/agent ") {
 			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
+			wantAgent = true
 		}
-		wantAgent = true
 	}
 	if answer == "" && !wantAgent && len(tools) > 0 {
 		answer = toolAnswer
