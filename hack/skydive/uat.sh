@@ -49,7 +49,7 @@ ok "cu click executed (agent-driven)"
 
 echo "== remote ink overlay check (LAN SSH mac hosts)"
 for host in $(python3 -c "import json,os;c=json.load(open(os.path.expanduser('~/.unreal-agent/config.json')));print(' '.join(c.get('screencontroller',{}).get('hosts',[])))" 2>/dev/null); do
-  if timeout 10 ssh -o BatchMode=yes -o ConnectTimeout=4 "$host" "grep -q 'Suite complete' ~/.unreal-agent/ink.json" 2>/dev/null; then
+  if timeout 10 ssh -o BatchMode=yes -o ConnectTimeout=4 "$host" "grep -q 'UAT OK' ~/.unreal-agent/ink.json" 2>/dev/null; then
     ok "remote ink mirrored on $host"
   else
     die "remote ink not mirrored on $host (overlay/ink_server or TCC)"
