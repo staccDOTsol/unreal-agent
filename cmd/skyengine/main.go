@@ -890,8 +890,6 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(201)
 	w.Write(enc)
 	return
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(enc)
 }
 
 func handler(w http.ResponseWriter, r *http.Request) {
@@ -1236,9 +1234,8 @@ func readVariantIndex() int {
 	// Pinned to variant 130 (session.created matching the app's state revision +
 	// history window) so reconnects/reopens never fall off the protocol.
 	if os.Getenv("SKY_VARIANT_SCAN") == "1" {
-		mu := attemptMu
-		mu.Lock()
-		defer mu.Unlock()
+		attemptMu.Lock()
+		defer attemptMu.Unlock()
 		data, _ := os.ReadFile("/tmp/sky_variant_idx")
 		n := 0
 		fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &n)
