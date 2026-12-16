@@ -23,12 +23,18 @@ var actSeq int64
 var keepaliveOnce sync.Once
 var inspectMu sync.Mutex
 var inspectAt time.Time
+var lastActAt time.Time
 
 func startCUKeepalive() {
 	keepaliveOnce.Do(func() {
 		go func() {
 			for {
-				time.Sleep(1500 * time.Millisecond)
+				time.Sleep(1200 * time.Millisecond)
+				// Only keep the turn warm during an active computer-use burst;
+				// idle keepalive inspect.started drives the app CPU up (fans!).
+				if time.Since(lastActAt) > 2500*time.Millisecond {
+					continue
+				}
 				micMu.Lock()
 				dc := currentDC
 				busy := micBusy
@@ -107,6 +113,7 @@ func execCUCommand(name string, cmd any) map[string]any {
 	cidBase := fmt.Sprintf("act_%s_%d", sanitizeName(name), seq)
 	marker := cidBase + "_"
 	sentAt := time.Now()
+	lastActAt = time.Now()
 	mirrorRemoteInk(cmd)
 	// drain stale results so we can find ours
 drain:
