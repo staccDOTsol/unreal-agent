@@ -191,13 +191,14 @@ Reply with ONE JSON object only, no prose. Available tools:
 {"tool":"click","x":<int>,"y":<int>,"button":"left|right|middle","count":1}
 {"tool":"type","text":"<literal text to type into the focused element>"}
 {"tool":"press","key":"<single character or return|tab|space|escape>"}
-{"tool":"draw","shape":"box|circle|heart|line|triangle","color":"red|green|blue|yellow|cyan|magenta|white|#rrggbb"}
+{"tool":"draw","shape":"box|circle|heart|line|triangle","color":"red|green|blue|yellow|cyan|magenta|white|#rrggbb","x":<int>,"y":<int>,"w":<int>,"h":<int>,"size":4..9}
+{"tool":"ink","points":["x,y","x,y",...],"color":"red","size":6}
 {"tool":"drawtext","text":"<short text>"}
 {"tool":"erase"} {"tool":"clear"} {"tool":"inspect"} {"tool":"sleep","ms":300}
 {"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
 {"tool":"label","x":<int>,"y":<int>,"text":"<short>"} {"tool":"fill","color":"red"}
 {"tool":"done","answer":"<short final reply to the user>"}
-Coordinates are picture pixels from the OCR list. Prefer clicking the center of a matching OCR item. One action per step.`, picW, picH)
+Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.`, picW, picH)
 	history := []string{}
 	answers := []string{}
 	for step := 0; step < maxSteps; step++ {
@@ -337,8 +338,37 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 			shape = "box"
 		}
 		color := parseColor(strings.ToLower(str("color")), str("color"))
-		return map[string]any{"type": "computer.ink", "tool": "pen", "color": color, "size": 7, "points": shapePoints(shape)},
-			"Drew a " + shape + "."
+		bw := num("w", num("width", 280))
+		bh := num("h", num("height", 220))
+		bx := clampInt(num("x", (picW-bw)/2), 4, picW-20)
+		by := clampInt(num("y", (picH-bh)/2), 4, picH-20)
+		sz := num("size", 7)
+		if sz < 4 {
+			sz = 4
+		} else if sz > 9 {
+			sz = 9
+		}
+		return map[string]any{"type": "computer.ink", "tool": "pen", "color": color, "size": sz, "points": shapePointsAt(shape, bx, by, bw, bh)},
+			fmt.Sprintf("Drew a %s at %d,%d.", shape, bx, by)
+	case "ink":
+		if ps, ok := act["points"].([]any); ok {
+			pts := []string{}
+			for _, v := range ps {
+				if sv, ok := v.(string); ok {
+					pts = append(pts, sv)
+				}
+			}
+			if len(pts) >= 2 {
+				sz := num("size", 7)
+				if sz < 4 {
+					sz = 4
+				} else if sz > 9 {
+					sz = 9
+				}
+				return map[string]any{"type": "computer.ink", "tool": "pen", "color": parseColor(strings.ToLower(str("color")), str("color")), "size": sz, "points": pts}, "Inked."
+			}
+		}
+		return nil, ""
 	case "scroll":
 		dy := num("dy", 0)
 		dx := num("dx", 0)
@@ -379,8 +409,10 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 			return nil, ""
 		}
 		color := parseColor(strings.ToLower(str("color")), str("color"))
-		return map[string]any{"type": "computer.ink", "tool": "text1", "color": color, "size": 28, "points": []string{"180,260"}, "text": txt},
-			"Drew the text."
+		x := clampInt(num("x", 120), 4, picW-60)
+		y := clampInt(num("y", 260), 20, picH-20)
+		return map[string]any{"type": "computer.ink", "tool": "text1", "color": color, "size": 28, "points": []string{fmt.Sprintf("%d,%d", x, y)}, "text": txt},
+			fmt.Sprintf("Drew text at %d,%d.", x, y)
 	}
 	return nil, ""
 }
