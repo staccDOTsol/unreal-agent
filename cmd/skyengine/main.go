@@ -2101,15 +2101,55 @@ func whisperWav(wav string) string {
 	if err := os.WriteFile(wavPath, []byte(wav), 0o600); err != nil {
 		return ""
 	}
-	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np", "-t", "8")
-	var out bytes.Buffer
-	cmd.Stdout = &out
+	outPrefix := dir + "/out"
+	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np", "-t", "8", "-oj", "-of", outPrefix)
+	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
 		logf(`{"whisper_error":%q}`, err.Error())
 		return ""
 	}
-	return strings.TrimSpace(out.String())
+	data, err := os.ReadFile(outPrefix + ".json")
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		Text     string `json:"text"`
+		Segments []struct {
+			Text         string  `json:"text"`
+			NoSpeechProb float64 `json:"no_speech_prob"`
+			AvgLogProb   float64 `json:"avg_logprob"`
+		} `json:"segments"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return ""
+	}
+	if len(parsed.Segments) == 0 {
+		return ""
+	}
+	maxNoSpeech := 0.0
+	sumLog, n := 0.0, 0
+	for _, sg := range parsed.Segments {
+		if sg.NoSpeechProb > maxNoSpeech {
+			maxNoSpeech = sg.NoSpeechProb
+		}
+		sumLog += sg.AvgLogProb
+		n++
+	}
+	avgLog := sumLog / float64(n)
+	// Ambient noise (fans/storm/music beds): whisper flags high no-speech
+	// probability or low confidence. Drop, don't answer the weather.
+	if maxNoSpeech > 0.55 || avgLog < -0.85 {
+		logf(`{"stt_noise":%q,"no_speech":%.2f,"avg_logprob":%.2f}`, strings.TrimSpace(parsed.Text), maxNoSpeech, avgLog)
+		return ""
+	}
+	text := strings.TrimSpace(parsed.Text)
+	if text == "" {
+		for _, sg := range parsed.Segments {
+			text += " " + sg.Text
+		}
+	}
+	return strings.TrimSpace(text)
 }
 
 func micLoop() {
