@@ -134,8 +134,13 @@ func (s *Server) Count() int {
 	return s.strokes
 }
 
+// Serve runs the mirrored ink API on listen using the given server.
+func Serve(listen string, server *Server) error {
+	httpServer := &http.Server{Addr: listen, Handler: server.Handler()}
+	return httpServer.ListenAndServe()
+}
+
 // Listen serves the mirrored ink API on listen (e.g. 127.0.0.1:8791).
 func Listen(listen string, surface Surface) error {
-	server := &http.Server{Addr: listen, Handler: NewServer(surface).Handler()}
-	return server.ListenAndServe()
+	return Serve(listen, NewServer(surface))
 }

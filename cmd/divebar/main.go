@@ -45,7 +45,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		args = args[1:]
 	}
 	switch command {
-	case "go", "gateway", "lanes", "swarm", "preflight", "sus", "remote", "devices", "screencontroller", "config", "providers", "topology", "cu":
+	case "go", "gateway", "lanes", "swarm", "preflight", "sus", "remote", "devices", "screencontroller", "remoteink", "config", "providers", "topology", "cu":
 		// startup: coalesce config + derive Cairn runtime files synchronously
 		// (fast, ms); preflight refresh runs async in-process for daemons or as
 		// a detached background process for short-lived commands.
@@ -80,6 +80,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return preflightCommand(home, args, stdout, stderr)
 	case "topology", "topo":
 		return topologyCommand(home, args, stdout, stderr)
+	case "remoteink":
+		return remoteInkCommand(home, args, stdout, stderr)
 	case "cu":
 		return cuCommand(home, args, stdout, stderr)
 	case "screencontroller":
@@ -120,6 +122,7 @@ func printHelp(w io.Writer) {
   divebar topology        show window/display/quadrant/lane mapping + picking policy
   divebar cu obs|click|type|press|draw|...  agent-in-the-loop computer use via Skydive tools
   divebar screencontroller run the loopback screen-capture service (127.0.0.1:8790)
+  divebar remoteink      run the mirrored-ink receiver + overlay (127.0.0.1:8791)
   divebar remote list     probe SSH machines for screens, mics, GPUs/local models
   divebar remote listen <host> [secs]
                           remote mic -> local whisper STT -> divebar swarm

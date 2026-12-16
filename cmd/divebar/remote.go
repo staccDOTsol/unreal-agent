@@ -456,6 +456,19 @@ func remoteDeployCommand(home string, cfg settings.Settings, args []string, stdo
 		} else {
 			fmt.Fprintf(stdout, "%-8s FAIL    start: %v %s\n", host, err, health)
 		}
+		// RemoteInk receiver + overlay: where the engine mirrors computer.ink strokes.
+		inkStart := "pkill -f 'divebar remoteink' >/dev/null 2>&1 || true; nohup ~/.local/bin/divebar remoteink --listen 127.0.0.1:8791 > ~/.unreal-agent/logs/remoteink.log 2>&1 < /dev/null & sleep 0.8; curl -s -m 2 http://127.0.0.1:8791/health || true"
+		inkCtx, inkCancel := context.WithTimeout(context.Background(), 12*time.Second)
+		inkCmd := exec.CommandContext(inkCtx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", host, inkStart)
+		inkOut, inkErr := inkCmd.CombinedOutput()
+		inkCancel()
+		inkHealth := strings.TrimSpace(string(inkOut))
+		if inkErr == nil && strings.Contains(inkHealth, `"ok":true`) {
+			okCount++
+			fmt.Fprintf(stdout, "%-8s OK      remoteink 127.0.0.1:8791 (%s)\n", host, inkHealth)
+		} else {
+			fmt.Fprintf(stdout, "%-8s WARN    remoteink start: %v %s\n", host, inkErr, inkHealth)
+		}
 		// persist configuration on success/failure of probe
 		updateRemoteConfig(&cfg, host, good)
 	}

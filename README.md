@@ -27,16 +27,16 @@ divebar         # 60-second setup wizard
 
 | Area | What you get |
 |---|---|
-| **CLI** | `divebar setup/install/go`, `do`, `listen`, `swarm` (Cairn), `lanes`, `gateway`, `preflight`, `topology`, `cu`, `config`, `providers`, `remote` |
+| **CLI** | `divebar setup/install/go`, `do`, `listen`, `swarm` (Cairn), `lanes`, `gateway`, `preflight`, `topology`, `cu`, `config`, `providers`, `remote`, `remoteink`, `screencontroller` |
 | **Config** | Single source of truth `~/.unreal-agent/config.json` — coalesced & migrated on every startup; `divebar config set …` for everything |
 | **Preflight sus** | Async startup audit: SSH hosts (deduped by resolved hostname, Unix+PowerShell), CLI install/config/smoke matrix (`pi`, `opencode`, `hermes`, `claude`, `codex`, `goose` + 17 detected CLIs), model server coverage (`8088` 9B, `8877` ASR, `8484` gateway, `11434` Ollama); 600 s memo |
-| **Lanes** | 4 quadrants per display, virtual displays on demand, remote displays over SSH, per-turn picking (explicit → pointer 250 ms cache → main Q0), writer lock for click/insert/plan |
+| **Lanes** | 4 quadrants per display, virtual displays on demand (`POST /api/virtual-displays`, frames fed via `POST /api/screens/<id>/frame`), remote displays over SSH, per-turn picking (explicit → pointer 250 ms cache → main Q0), writer lock for click/insert/plan |
 | **Topology** | One window id; window→quadrant placement (`skywindows`), `/api/topology`, `/api/windows`, `/api/pick` by window |
 | **Governor** | 60 s prune commands, 5 min disk headroom check, 30 min purge stale `/tmp` + trim logs, layout-change frame freeing; `/api/gov` |
 | **Computer use** | `/obs` (screenshot+OCR+windows), `/act` (click/type/press/scroll/drag/draw/ink/drawtext/label/fill/erase/clear/inspect/sleep), `/agent` (observe→decide→act loop, gateway deepseek planner + local 9B fallback) |
 | **Voice** | Mic RTP → Ogg → denoise → whisper large-v3-turbo (confidence-gated, silence-padded) → fast answer → multi-line ink text → TTS; echo guard, fan/ambient filter |
 | **Skydive hijack** | `cmd/skyengine`: local realtime backend over TLS — session variants, prompt/answer, ink canvas (`pen`/`text1`/`eraser`/`selection`/`clear`), labels, TTS, command results; full wire matrix in `docs/SKY_HIJACK.md` |
-| **Remote Macs** | `divebar remote deploy <host>` installs `screencontroller` + `RemoteInk` overlay over LAN/Tailscale SSH; ink strokes mirrored |
+| **Remote Macs** | `divebar remote deploy <host>` installs `screencontroller` (:8790) + `divebar remoteink` (:8791, click-through overlay window) over LAN/Tailscale SSH; `computer.ink`/`annotations.clear` mirrored from the engine |
 | **Cairn swarm** | Fact/intent/hint blackboard, workers = quadrants × displays; `divebar swarm <goal>`; server+dispatcher config derived from unified config |
 | **Releases** | Signed + notarized macOS builds, Linux/Windows binaries, `install.sh`, `SHA256SUMS` via GitHub Actions |
 
