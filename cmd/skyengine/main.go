@@ -1829,7 +1829,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
 		if wantAgent {
-			ans, summary := runComputerUse(agentPrompt, sendScan, 4)
+			ans, summary := runComputerUse(agentPrompt, sendScan, 3)
 			appendLog(dcPath, "agent: "+summary)
 			if strings.TrimSpace(ans) == "" {
 				// fallback to deterministic tool router if the model failed

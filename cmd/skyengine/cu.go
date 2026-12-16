@@ -256,7 +256,7 @@ func runComputerUseAccount(goal string) (string, string) {
 	send := func(name string, cmd any, stale ...bool) {
 		_ = execCUCommand(name, cmd)
 	}
-	return runComputerUse(goal, send, 5)
+	return runComputerUse(goal, send, 3)
 }
 
 // mirrorRemoteInk forwards ink/clear commands to remote Mac overlays deployed

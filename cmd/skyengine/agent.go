@@ -187,8 +187,9 @@ func looksLikeAction(prompt string) bool {
 // concise answer for TTS/ink rendering plus a log summary.
 func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
 	if maxSteps <= 0 {
-		maxSteps = 5
+		maxSteps = 3
 	}
+	deadline := time.Now().Add(16 * time.Second)
 	picW, picH := pictureSize()
 	system := fmt.Sprintf(`You are a computer-use agent driving a Mac through tool calls on a %dx%d picture coordinate space.
 Reply with ONE JSON object only, no prose. Available tools:
@@ -205,7 +206,12 @@ Reply with ONE JSON object only, no prose. Available tools:
 Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.`, picW, picH)
 	history := []string{}
 	answers := []string{}
+	lastTool := ""
 	for step := 0; step < maxSteps; step++ {
+		if time.Now().After(deadline) {
+			history = append(history, "time budget reached")
+			break
+		}
 		obs := observeScreen()
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "GOAL: %s\n", goal)
@@ -232,6 +238,7 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 		}
 		if len(history) > 0 {
 			fmt.Fprintf(&sb, "Actions so far:\n%s\n", strings.Join(history, "\n"))
+			fmt.Fprintf(&sb, "Do NOT repeat an action already listed. If the goal is achieved — or for any normal question — reply {\"tool\":\"done\",\"answer\":\"<short final reply>\"}.\n")
 		}
 		reply, err := llmChat(system, sb.String())
 		if err != nil {
@@ -251,6 +258,11 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 			}
 			break
 		}
+		if tool == lastTool && (tool == "draw" || tool == "ink" || tool == "drawtext") {
+			// model is looping on the same draw action; treat the goal as done
+			break
+		}
+		lastTool = tool
 		name := fmt.Sprintf("agent_%s%d", tool, step+1)
 		cmd, desc := actionToCommand(tool, act, picW, picH)
 		if cmd == nil {
