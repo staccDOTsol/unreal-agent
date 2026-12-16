@@ -1973,7 +1973,7 @@ func decodeOggToWav(ogg []byte) (string, error) {
 	if err := os.WriteFile(oggPath, ogg, 0o600); err != nil {
 		return "", err
 	}
-	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath)
+	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "apad=pad_dur=0.4", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		os.RemoveAll(dir)
 		return "", fmt.Errorf("ffmpeg: %v %s", err, strings.TrimSpace(string(out)))
@@ -2020,7 +2020,7 @@ func wavRMS(wav []byte) int {
 func whisperWav(wav string) string {
 	model := os.Getenv("SKY_WHISPER_MODEL")
 	if model == "" {
-		model = "/Users/stacc/fullstacc-factory/models/ggml-small.en.bin"
+		model = "/Users/stacc/fullstacc-factory/models/ggml-large-v3-turbo-q5_0.bin"
 	}
 	dir, err := os.MkdirTemp("", "sky-whisper-")
 	if err != nil {
