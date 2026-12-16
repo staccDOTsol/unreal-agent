@@ -987,7 +987,22 @@ func startAdmin() {
 			http.Error(w, "bad json", 400)
 			return
 		}
-		dc := waitDC(12 * time.Second)
+		var dc *webrtc.DataChannel
+		if req.Stale {
+			// wire-validity probes only need a live channel, not an idle turn
+			dl := time.Now().Add(8 * time.Second)
+			for time.Now().Before(dl) {
+				micMu.Lock()
+				dc = currentDC
+				micMu.Unlock()
+				if dc != nil {
+					break
+				}
+				time.Sleep(80 * time.Millisecond)
+			}
+		} else {
+			dc = waitDC(12 * time.Second)
+		}
 		if dc == nil {
 			http.Error(w, "no dc", 503)
 			return

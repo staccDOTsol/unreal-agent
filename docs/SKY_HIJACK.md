@@ -110,3 +110,11 @@ agent drives it (nothing runs autonomously on normal prompts).
   literal text, press key, draw ink shapes/text, erase/clear ink, inspect,
   sleep, done. (Legacy wire verbs like move/scroll/drag have no validated
   payload on this app build and are intentionally not exposed.)
+
+## Validated wire payloads (fuzz round 2, stale_context = wire-valid)
+- scroll: `{"type":"computer.scroll","dy":10,"dx":0}` (both dy & dx required; optional at/absolute/relative/ms/from).
+- drag: `{"type":"computer.drag","from":[100,100],"to":[300,300],"button":"left"}` (button required).
+- angle: `{"type":"computer.angle","degrees":30}` (optional center/radius).
+- label: `{"type":"computer.label","at":[100,100],"text":"hi"}` (optional style{color,width}).
+- fill: from/to (+drawing_id/style); box/line/platter/circle(center+radius)/arc(center+radius+start_degrees+end_degrees) valid.
+- still no validated payload: move (all x/y/at/from-to/points/strings variants invalid), hotkey (key/name/character/text/modifier variants invalid), canvas (name/title/action variants invalid), polyline variants invalid.

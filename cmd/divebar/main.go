@@ -45,10 +45,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		args = args[1:]
 	}
 	switch command {
-	case "go", "gateway", "lanes", "swarm", "preflight", "sus", "remote", "devices", "screencontroller", "config", "providers":
-		// startup coalesce: load+merge config.json, regenerate derived Cairn
-		// runtime files, and kick the quick sus in the background (non-blocking).
-		go startupSync(home, command)
+	case "go", "gateway", "lanes", "swarm", "preflight", "sus", "remote", "devices", "screencontroller", "config", "providers", "topology", "cu":
+		// startup: coalesce config + derive Cairn runtime files synchronously
+		// (fast, ms); preflight refresh runs async in-process for daemons or as
+		// a detached background process for short-lived commands.
+		startupSync(home, command)
 	}
 	switch command {
 	case "", "menu", "setup":
@@ -416,7 +417,7 @@ func sameFile(a, b string) bool {
 }
 
 func goCommand(home string, stdout, stderr io.Writer) int {
-	config, err := settings.Load(home)
+	config, err := settings.LoadOrMigrate(home)
 	if err != nil {
 		fmt.Fprintf(stderr, "divebar: %v\n", err)
 		return 1
@@ -972,16 +973,33 @@ func preflightCommand(home string, args []string, stdout, stderr io.Writer) int 
 	return 0
 }
 
-// startupSync runs asynchronously at CLI startup: coalesces config, derives
-// Cairn runtime files, and refreshes the preflight report in the background.
+// startupSync runs at CLI startup: config coalesce + Cairn runtime derivation
+// are synchronous and cheap (<10ms). Preflight (SSH/CLI/model sus) is async:
+// goroutine for long-running daemons, detached background process otherwise,
+// so short-lived commands never wait and still leave a fresh report.
 func startupSync(home, command string) {
 	cfg, err := settings.LoadOrMigrate(home)
 	if err != nil {
 		return
 	}
 	_, _ = cairncfg.Sync(home, cfg)
-	if cfg.Preflight.Auto {
+	if !cfg.Preflight.Auto {
+		return
+	}
+	switch command {
+	case "preflight", "sus":
+		return
+	case "go", "gateway", "lanes", "screencontroller":
 		preflight.RefreshAsync(home, false)
+	default:
+		if exe, err := os.Executable(); err == nil {
+			cmd := exec.Command(exe, "preflight", "--wait")
+			detach(cmd)
+			cmd.Stdout, cmd.Stderr, cmd.Stdin = nil, nil, nil
+			if cmd.Start() == nil {
+				_ = cmd.Process.Release()
+			}
+		}
 	}
 }
 
