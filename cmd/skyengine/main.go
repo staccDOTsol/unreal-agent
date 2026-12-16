@@ -1,0 +1,1790 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pion/logging"
+	"github.com/pion/rtcp"
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+
+	"github.com/unreallabsai/unreal-agent/internal/preflight"
+	"github.com/unreallabsai/unreal-agent/internal/settings"
+)
+
+var skyCfg settings.Settings
+var skyHome string
+
+var pionAPI *webrtc.API
+var currentSessionID string
+var currentSdpSID, currentSdpVer, currentOfferSID, currentOfferVer, currentHistoryID, currentStateID string
+var currentHistoryRaw string
+var videoMu sync.Mutex
+var videoSRNtpRaw uint64
+var videoSRRtp uint32
+var latestVideoRtp uint32
+var haveVideoSR, haveVideoPkt bool
+var audioTrack *webrtc.TrackLocalStaticSample
+var currentStateRevision int64
+var currentHistoryNumber int64
+
+var attemptMu sync.Mutex
+var attemptN int
+var dcBatchSeq int64
+
+func nextBatchSeq() int64 { return atomic.AddInt64(&dcBatchSeq, 1) }
+
+var frameMu sync.Mutex
+var knownFrameTS int64
+var knownFrameAt time.Time
+
+type namedCmd struct {
+	Name    string         `json:"name"`
+	Command map[string]any `json:"command"`
+	Stale   bool           `json:"stale"`
+}
+
+var suiteMu sync.Mutex
+var suiteQueue []namedCmd
+var forcedAnswer string
+
+var (
+	audioGen    int
+	currentDC   *webrtc.DataChannel
+	micMu       sync.Mutex
+	micPackets  [][]byte
+	micBusy     bool
+	micCooldown time.Time
+	micStarted  bool
+)
+
+func nextAttempt() int { attemptMu.Lock(); attemptN++; n := attemptN; attemptMu.Unlock(); return n }
+
+var (
+	logMu   sync.Mutex
+	logPath = envOr("SKY_LOG", "/tmp/sky_engine.log")
+	dcPath  = envOr("SKY_DC_LOG", "/tmp/sky_dc.log")
+)
+
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+func appendLog(path, line string) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintln(f, line)
+}
+
+func logf(format string, args ...any) {
+	appendLog(logPath, fmt.Sprintf(`{"t":%d,`, time.Now().UnixMilli())+fmt.Sprintf(format, args...))
+}
+
+func randomID() string {
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+type signalRequest struct {
+	Session   json.RawMessage `json:"session"`
+	Transport struct {
+		Type string          `json:"type"`
+		SDP  string          `json:"sdp"`
+		DCID json.RawMessage `json:"dcid"`
+	} `json:"transport"`
+}
+
+func resolveRealIP(ctx context.Context) string {
+	dohReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://1.1.1.1/dns-query?name=chatgpt.com&type=A", nil)
+	dohReq.Header.Set("Accept", "application/dns-json")
+	dohResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(dohReq)
+	if err != nil {
+		return ""
+	}
+	defer dohResp.Body.Close()
+	var doh struct {
+		Answer []struct {
+			Type int    `json:"type"`
+			Data string `json:"data"`
+		} `json:"Answer"`
+	}
+	_ = json.NewDecoder(dohResp.Body).Decode(&doh)
+	for _, ans := range doh.Answer {
+		if ans.Type == 1 {
+			return ans.Data
+		}
+	}
+	return ""
+}
+
+func newRealClient(realIP string) *http.Client {
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (conn net.Conn, err error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", realIP+":443")
+	}}
+	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
+}
+
+func forwardReal(ctx context.Context, body []byte, headers http.Header) ([]byte, int, error) {
+	realIP := resolveRealIP(ctx)
+	if realIP == "" {
+		return nil, 0, fmt.Errorf("no real ip")
+	}
+	client := newRealClient(realIP)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://chatgpt.com/realtime/sd", strings.NewReader(string(body)))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Host = "chatgpt.com"
+	for k, vs := range headers {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return data, resp.StatusCode, nil
+}
+
+func handleSignal(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	if os.Getenv("SKY_FORWARD") == "1" {
+		data, status, err := forwardReal(r.Context(), body, r.Header)
+		if err != nil {
+			logf(`{"forward_error":%q}`, err.Error())
+		} else {
+			_ = os.WriteFile("/tmp/sky_real_response.json", data, 0o666)
+			logf(`{"forward_status":%d,"forward_len":%d,"preview":%q}`, status, len(data), string(data[:min(len(data), 300)]))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			w.Write(data)
+			return
+		}
+	}
+	var req signalRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		logf(`{"signal_error":%q}`, err.Error())
+		http.Error(w, "bad json", 400)
+		return
+	}
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal(body, &raw)
+	{
+		var sm map[string]json.RawMessage
+		if json.Unmarshal(req.Session, &sm) == nil {
+			if h, ok := sm["history"]; ok {
+				currentHistoryRaw = string(h)
+				var hm map[string]any
+				if json.Unmarshal(h, &hm) == nil {
+					if v, ok := hm["number"].(float64); ok {
+						currentHistoryNumber = int64(v)
+					}
+				}
+			}
+			if ss, ok := sm["state_snapshot"]; ok {
+				var sm2 map[string]any
+				if json.Unmarshal(ss, &sm2) == nil {
+					if v, ok := sm2["revision"].(float64); ok {
+						currentStateRevision = int64(v)
+					}
+				}
+			}
+		}
+	}
+	var sess map[string]json.RawMessage
+	_ = json.Unmarshal(req.Session, &sess)
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	skeys := make([]string, 0, len(sess))
+	for k := range sess {
+		skeys = append(skeys, k)
+	}
+	if os.Getenv("SKY_SNIFF") == "1" {
+		go startEngineSniffer(context.Background(), body, r.Header.Clone(), logf)
+	}
+	_ = os.WriteFile("/tmp/sky_last_signal.json", body, 0o666)
+	if hb, herr := json.Marshal(r.Header); herr == nil {
+		_ = os.WriteFile("/tmp/sky_last_headers.json", hb, 0o666)
+	}
+	attempt := nextAttempt()
+	_ = os.WriteFile(fmt.Sprintf("/tmp/sky_req_%d.json", attempt), body, 0o666)
+	_ = os.WriteFile(fmt.Sprintf("/tmp/sky_offer_%d.sdp", attempt), []byte(req.Transport.SDP), 0o666)
+	safeHeaders := map[string]string{}
+	for k, v := range r.Header {
+		if strings.EqualFold(k, "Authorization") {
+			safeHeaders[k] = "<redacted>"
+		} else {
+			safeHeaders[k] = strings.Join(v, ",")
+		}
+	}
+	meta, _ := json.MarshalIndent(map[string]any{"attempt": attempt, "headers": safeHeaders, "top_keys": keys, "session_keys": skeys}, "", "  ")
+	_ = os.WriteFile(fmt.Sprintf("/tmp/sky_meta_%d.json", attempt), meta, 0o666)
+	logf(`{"signal_offer":%d,"sdp_len":%d,"type":%q,"headers":%q}`, attempt, len(req.Transport.SDP), req.Transport.Type, safeHeaders)
+	pc, err := pionAPI.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		logf(`{"pc_error":%q}`, err.Error())
+		http.Error(w, "pc error", 500)
+		return
+	}
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		logf(`{"pc_state":%q}`, state.String())
+	})
+	var negotiatedDC *webrtc.DataChannel
+	{
+		neg := true
+		streamID := uint16(0)
+		var dcErr error
+		negotiatedDC, dcErr = pc.CreateDataChannel("", &webrtc.DataChannelInit{Negotiated: &neg, ID: &streamID})
+		if dcErr != nil {
+			logf(`{"negotiated_dc_error":%q}`, dcErr.Error())
+		} else {
+			negotiatedDC.OnOpen(func() {
+				appendLog(dcPath, "negotiated dc0 open")
+				micMu.Lock()
+				audioGen++
+				currentDC = negotiatedDC
+				micPackets = nil
+				micCooldown = time.Time{}
+				micMu.Unlock()
+				id := currentSessionID
+				ev := "event_" + randomID()
+				ts := time.Now().Unix()
+				variant := readVariantIndex()
+				var payload string
+				evJSON := fmt.Sprintf(`"event_id":%q,"type":"session.created"`, ev)
+				switch variant {
+				case 0:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q}}`, evJSON, id)
+				case 1:
+					payload = fmt.Sprintf(`{%s,"id":%q}`, evJSON, id)
+				case 2:
+					payload = fmt.Sprintf(`{%s,"session_id":%q}`, evJSON, id)
+				case 3:
+					payload = fmt.Sprintf(`{%s,"session":%q}`, evJSON, id)
+				case 4:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"created":%d}}`, evJSON, id, ts)
+				case 5:
+					payload = fmt.Sprintf(`{%s,"id":%q,"created":%d}`, evJSON, id, ts)
+				case 6:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q},"created":%d}`, evJSON, id, ts)
+				case 7:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"object":"session"},"created":%d}`, evJSON, id, ts)
+				case 8:
+					payload = fmt.Sprintf(`{%s,"created":%d}`, evJSON, ts)
+				case 9:
+					payload = fmt.Sprintf(`{%s,"id":%q,"created":%s}`, evJSON, id, currentSdpVer)
+				case 10:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"created":%s}}`, evJSON, id, currentSdpVer)
+				case 11:
+					payload = fmt.Sprintf(`{%s,"session_id":%q,"created":%s}`, evJSON, id, currentSdpVer)
+				case 12:
+					payload = fmt.Sprintf(`{%s,"id":%q,"created":%s}`, evJSON, id, currentSdpSID)
+				case 13:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"created":%s}}`, evJSON, id, currentSdpSID)
+				case 14:
+					payload = fmt.Sprintf(`{%s,"created":%s}`, evJSON, currentSdpSID)
+				case 15:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q},"created":%s,"engine_session":%q}`, evJSON, id, currentSdpVer, id)
+				case 16:
+					payload = fmt.Sprintf(`{"event_id":%q,"type":"session","session":{"id":%q}}`, ev, id)
+				case 17:
+					payload = fmt.Sprintf(`{"event_id":%q,"type":"session_created","session":{"id":%q}}`, ev, id)
+				case 18:
+					payload = fmt.Sprintf(`{"event_id":%q,"type":"session.ready","session":{"id":%q}}`, ev, id)
+				case 19:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"created":%s}}`, evJSON, id, currentSdpVer+"000")
+				case 20:
+					payload = fmt.Sprintf(`{%s,"id":%q,"session_id":%q,"created":%s,"created_at":%s,"session":{"id":%q}}`, evJSON, id, id, currentSdpVer, currentSdpVer, id)
+				case 21:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"created_at":%s}}`, evJSON, id, currentSdpVer)
+				case 22:
+					payload = fmt.Sprintf(`{%s,"created":%s}`, evJSON, currentSdpVer+"000")
+				case 23:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"session_id":%q,"object":"session","model":"sd-fast","created":%s}}`, evJSON, id, id, currentSdpVer)
+				case 24:
+					payload = fmt.Sprintf(`{"type":"session.created","session":{"id":%q}}`, id)
+				case 25:
+					payload = fmt.Sprintf(`{%s,"answer":{"session":{"id":%q}}}`, evJSON, id)
+				case 26:
+					payload = fmt.Sprintf(`{%s,"commands":[]}`, evJSON)
+				case 27:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%s}}`, evJSON, currentSdpSID)
+				case 28:
+					payload = fmt.Sprintf(`{%s,"id":%s}`, evJSON, currentSdpSID)
+				case 29:
+					payload = fmt.Sprintf(`{%s,"created":%s}`, evJSON, currentSdpSID)
+				case 30:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"created":%s},"created":%s}`, evJSON, id, currentSdpVer, currentSdpVer)
+				case 31:
+					payload = fmt.Sprintf(`{%s,"session_id":%q,"created":%s}`, evJSON, id, currentSdpVer+"000")
+				case 32:
+					payload = fmt.Sprintf(`{%s,"id":%q,"session_id":%q,"sessionId":%q,"created":%s,"created_at":%s,"engine_session":%q,"session":{"id":%q,"session_id":%q,"object":"session","model":"sd-fast","type":"skydive","created":%s,"created_at":%s}}`, evJSON, id, id, id, currentSdpVer, currentSdpVer, id, id, id, currentSdpVer, currentSdpVer)
+				case 33:
+					payload = fmt.Sprintf(`{%s,"id":%q,"session_id":%q,"sessionId":%q,"created":%s,"created_at":%s,"engine_session":%q,"session":{"id":%q,"session_id":%q,"object":"session","model":"sd-fast","type":"skydive","created":%s,"created_at":%s}}`, evJSON, id, id, id, currentSdpSID, currentSdpSID, id, id, id, currentSdpSID, currentSdpSID)
+				case 36:
+					payload = `{"type":"error","event_id":"event_test","error":{"message":"test","type":"test_error","code":"test","param":""}}`
+				case 37:
+					payload = `{}`
+				case 38:
+					payload = fmt.Sprintf(`{%s,"session":{"id":%q,"type":"session.created","event_id":%q},"answer":{"session":{"id":%q}},"sessionID":%q}`, evJSON, id, ev, id, id)
+				case 40:
+					payload = fmt.Sprintf(`{%s,"id":%q,"session_id":%q,"sessionID":%q,"sessionId":%q,"app_session_id":%q,"appSessionID":%q,"app_server_session_id":%q,"appServerSessionID":%q,"engine_session_id":%q,"answer_session_id":%q,"transceiver_session_id":%q,"created":%s,"created_at":%s,"session":{"id":%q,"session_id":%q,"sessionID":%q,"object":"session","created":%s,"created_at":%s}}`, evJSON, id, id, id, id, id, id, id, id, id, id, id, currentSdpVer, currentSdpVer, id, id, id, currentSdpVer, currentSdpVer)
+				case 41:
+					payload = fmt.Sprintf(`{%s,"id":%q,"session_id":%q,"sessionID":%q,"app_session_id":%q,"app_server_session_id":%q,"created":true,"session":{"id":%q,"session_id":%q,"sessionID":%q,"created":true}}`, evJSON, id, id, id, id, id, id, id, id)
+				case 42:
+					payload = fmt.Sprintf(`{%s,"created":%f,"session":{"id":%q}}`, evJSON, float64(time.Now().Unix()-978307200), id)
+				case 43:
+					payload = fmt.Sprintf(`{%s,"created":%f,"session":{"id":%q}}`, evJSON, float64(time.Now().Unix()), id)
+				case 44:
+					payload = fmt.Sprintf(`{%s,"created":%d,"session":{"id":%q}}`, evJSON, time.Now().UnixMilli(), id)
+				case 45:
+					payload = fmt.Sprintf(`{%s,"created":%q,"session":{"id":%q}}`, evJSON, time.Now().UTC().Format("2006-01-02T15:04:05Z"), id)
+				case 46:
+					payload = fmt.Sprintf(`{%s,"created":%f,"id":%q,"session_id":%q}`, evJSON, float64(time.Now().Unix()-978307200), id, id)
+				case 47:
+					payload = fmt.Sprintf(`{%s,"created":%s,"session":{"id":%q}}`, evJSON, currentOfferVer, id)
+				case 48:
+					payload = fmt.Sprintf(`{%s,"created":%s,"id":%q,"session_id":%q,"session":{"id":%q,"created":%s}}`, evJSON, currentOfferVer, id, id, id, currentOfferVer)
+				case 49:
+					payload = fmt.Sprintf(`{%s,"created":%s,"session":{"id":%q}}`, evJSON, currentOfferSID, id)
+				case 50:
+					payload = fmt.Sprintf(`{%s,"created":%s}`, evJSON, currentOfferVer)
+				case 52:
+					payload = fmt.Sprintf(`{%s,"session":%q,"created":%s}`, evJSON, id, currentSdpVer)
+				case 53:
+					payload = fmt.Sprintf(`{%s,"session":%q,"created":%f}`, evJSON, id, float64(time.Now().Unix()-978307200))
+				case 54:
+					payload = fmt.Sprintf(`{%s,"session":%q,"created":%d}`, evJSON, id, time.Now().UnixMilli())
+				case 55:
+					payload = fmt.Sprintf(`{%s,"sessionID":%q,"session":%q,"session_id":%q,"created":%s}`, evJSON, id, id, id, currentSdpVer)
+				case 56:
+					payload = fmt.Sprintf(`{%s,"session":%q,"created":0}`, evJSON, id)
+				case 57:
+					payload = fmt.Sprintf(`{%s,"session":%q,"created":1}`, evJSON, id)
+				case 60:
+					obj := fmt.Sprintf(`"id":%q,"session_id":%q,"sessionID":%q,"sessionId":%q,"created":%s,"created_at":%s,"session":{"id":%q,"session_id":%q,"sessionID":%q,"created":%s}}`, id, id, id, id, currentSdpVer, currentSdpVer, id, id, id, currentSdpVer)
+					payload = fmt.Sprintf(`{%s,"id":%q,"session_id":%q,"sessionID":%q,"sessionId":%q,"created":%s,"created_at":%s,"session":{"id":%q,"session_id":%q,"sessionID":%q,"created":%s},"payload":{%s},"data":{%s},"body":{%s},"content":{%s},"created":{%s},"session_created":{%s},"result":{%s},"info":{%s},"metadata":{%s},"details":{%s},"event_data":{%s},"message":{%s}}`, evJSON, id, id, id, id, currentSdpVer, currentSdpVer, id, id, id, currentSdpVer, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj, obj)
+				case 61:
+					obj := fmt.Sprintf(`"id":%q,"session_id":%q,"created":%s}`, id, id, currentOfferVer)
+					payload = fmt.Sprintf(`{%s,"payload":{%s},"data":{%s},"session_created":{%s},"created":{%s},"session":{"id":%q,"session_id":%q,"created":%s}}`, evJSON, obj, obj, obj, obj, id, id, currentOfferVer)
+				case 62:
+					payload = fmt.Sprintf(`{%s,"created":%q}`, evJSON, id)
+				case 63:
+					payload = fmt.Sprintf(`{%s,"created":%q,"session":{"id":%q}}`, evJSON, id, id)
+				case 64:
+					payload = fmt.Sprintf(`{%s,"created":%q}`, evJSON, currentOfferSID)
+				case 65:
+					payload = fmt.Sprintf(`{%s,"created":%q}`, evJSON, currentSdpSID)
+				case 66:
+					payload = fmt.Sprintf(`{%s,"created":%q}`, evJSON, currentHistoryID)
+				case 67:
+					payload = fmt.Sprintf(`{%s,"created":%q}`, evJSON, currentStateID)
+				case 68:
+					payload = fmt.Sprintf(`{%s,"created":%q,"session":%q,"id":%q}`, evJSON, id, id, id)
+				case 69:
+					payload = fmt.Sprintf(`{"type":"session.created","created":%q}`, id)
+				case 70:
+					payload = fmt.Sprintf(`{%s,"created":{"id":%q}}`, evJSON, id)
+				case 71:
+					payload = fmt.Sprintf(`{%s,"created":{"session":{"id":%q}}}`, evJSON, id)
+				case 72:
+					payload = fmt.Sprintf(`{%s,"created":%q}`, evJSON, strings.TrimPrefix(id, "rtc_u187_"))
+				case 73:
+					payload = fmt.Sprintf(`{%s,"session":{"created":%q}}`, evJSON, id)
+				case 74:
+					payload = fmt.Sprintf(`{%s,"created":%q,"event":"session.created"}`, evJSON, id)
+				case 75:
+					payload = fmt.Sprintf(`{%s,"created":%q,"payload":%q}`, evJSON, id, id)
+				case 76:
+					payload = fmt.Sprintf(`{%s,"created":[%q,%q,null]}`, evJSON, id, id)
+				case 77:
+					payload = fmt.Sprintf(`{%s,"created":[%q,%q,0]}`, evJSON, id, id)
+				case 78:
+					payload = fmt.Sprintf(`{%s,"created":{"_0":%q,"_1":%q,"stateRevision":0}}`, evJSON, id, id)
+				case 79:
+					payload = fmt.Sprintf(`{%s,"created":{"sessionID":%q,"requestID":%q,"stateRevision":0}}`, evJSON, id, id)
+				case 80:
+					payload = fmt.Sprintf(`{%s,"created":[%q,null,null]}`, evJSON, id)
+				case 81:
+					payload = fmt.Sprintf(`{%s,"created":{"session":%q,"history":%q,"stateRevision":0}}`, evJSON, id, id)
+				case 82:
+					payload = fmt.Sprintf(`{"type":"created","event_id":%q,"created":[%q,%q,null]}`, ev, id, id)
+				case 83:
+					payload = fmt.Sprintf(`{"type":"created","event_id":%q,"created":%q}`, ev, id)
+				case 84:
+					payload = fmt.Sprintf(`{"type":"created","event_id":%q,"session":%q}`, ev, id)
+				case 85:
+					payload = fmt.Sprintf(`{%s,"created":{"_0":%q,"_1":%q,"stateRevision":null}}`, evJSON, id, id)
+				case 86:
+					payload = fmt.Sprintf(`{%s,"created":{"session":%q,"request":%q,"stateRevision":0}}`, evJSON, id, id)
+				case 88:
+					payload = fmt.Sprintf(`{"type":"created","event_id":%q,"created":{"session_id":%q,"session":%q,"id":%q,"stateRevision":0,"state_revision":0,"history":{"windowIndex":0},"windowIndex":0}}`, ev, id, id, id)
+				case 89:
+					payload = fmt.Sprintf(`{%s,"created":{"session_id":%q,"session":%q,"id":%q,"stateRevision":0,"state_revision":0,"history":{"windowIndex":0},"windowIndex":0}}`, evJSON, id, id, id)
+				case 90:
+					payload = fmt.Sprintf(`{"type":"created","event_id":%q,"created":[%q,%q,0,{"windowIndex":0}]}`, ev, id, id)
+				case 91:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":%q,"stateRevision":0,"history":{"windowIndex":0}}`, ev, id)
+				case 92:
+					payload = fmt.Sprintf(`{%s,"created":{"_0":%q,"_1":%q,"stateRevision":0,"history":[{"windowIndex":0}],"windowIndex":0}}`, evJSON, id, id)
+				case 93:
+					payload = fmt.Sprintf(`{%s,"created":[%q,%q,0,{"stateRevision":0,"history":[{"windowIndex":0}]}]}`, evJSON, id, id)
+				case 94:
+					payload = fmt.Sprintf(`{%s,"created":{"session":%q,"id":%q,"stateRevision":0,"history":[{"windowIndex":0}]}}`, evJSON, id, id)
+				case 95:
+					payload = fmt.Sprintf(`{%s,"created":{"_0":%q,"_1":%q,"stateRevision":null,"history":[]}}`, evJSON, id, id)
+				case 96:
+					payload = fmt.Sprintf(`{%s,"created":{"_0":%q,"_1":%q,"stateRevision":0,"history":[[{"windowIndex":0}]]}}`, evJSON, id, id)
+				case 97:
+					payload = fmt.Sprintf(`{%s,"created":{"session":%q,"stateRevision":0,"history":[[0]]}}`, evJSON, id)
+				case 98:
+					payload = fmt.Sprintf(`{%s,"created":[%q,%q,0,[[0]]]}`, evJSON, id, id)
+				case 99:
+					payload = fmt.Sprintf(`{%s,"created":{"session":%q,"id":%q,"history":[[{"windowIndex":0}]],"windowIndex":0,"stateRevision":0}}`, evJSON, id, id)
+				case 100:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":%q,"stateRevision":0,"history":[]}`, ev, id)
+				case 101:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":%q,"id":%q,"submissionID":%q,"stateRevision":0,"history":[]}`, ev, id, id, id)
+				case 102:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q},"stateRevision":0,"history":{"windowIndex":0}}`, ev, id)
+				case 103:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":%q,"stateRevision":0,"history":[[{"windowIndex":0}]]}`, ev, id)
+				case 104:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"session":%q,"stateRevision":0,"history":[]}}`, ev, id)
+				case 105:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"session":%q,"id":%q,"stateRevision":0,"history":[],"windowIndex":0}}`, ev, id, id)
+				case 106:
+					payload = fmt.Sprintf(`{"type":"created","event_id":%q,"session":%q,"stateRevision":0,"history":[]}`, ev, id)
+				case 107:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":[%q,{"stateRevision":0,"history":[[{"windowIndex":0}]]}]}`, ev, id)
+				case 108:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"_0":%q,"_1":%q,"stateRevision":null,"history":null}}`, ev, id, id)
+				case 110:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"session":%q,"stateRevision":0,"history":[[{"windowIndex":0}]]}}`, ev, id)
+				case 111:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"sessionID":%q,"submissionID":%q,"stateRevision":0,"history":[[{"windowIndex":0}]]}}`, ev, id, id)
+				case 112:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"sessionID":%q,"id":%q,"stateRevision":0,"history":[[{"windowIndex":0}]]}}`, ev, id, id)
+				case 113:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":[%q,0,[[{"windowIndex":0}]]]}`, ev, id)
+				case 114:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"_0":%q,"_1":%q,"stateRevision":0,"history":[{"windowIndex":0}]}}`, ev, id, id)
+				case 115:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"created":{"_0":%q,"_1":%q,"stateRevision":0,"history":[[{"windowIndex":0}]]}}`, ev, id, id)
+				case 120:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q}}`, ev, id)
+				case 121:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"stateRevision":0,"history":null,"windowIndex":0}}`, ev, id)
+				case 122:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"stateRevision":1,"windowIndex":0,"history":{"windowIndex":0}}}`, ev, id)
+				case 124:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":0,"history":null,"window_index":0}}`, ev, id)
+				case 125:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":0,"window_index":0}}`, ev, id)
+				case 126:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":0,"history":{"window_index":0,"session_id":%q,"id":%q},"window_index":0}}`, ev, id, id, id)
+				case 127:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":0,"window_index":0}}`, ev, currentSdpSID)
+				case 128:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":0,"window_index":0}}`, ev, currentOfferSID)
+				case 130:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":%d,"history":%s,"window_index":0}}`, ev, id, currentStateRevision, currentHistoryRaw)
+				case 131:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":%d,"history":%s,"window_index":%d}}`, ev, id, currentStateRevision, currentHistoryRaw, currentHistoryNumber)
+				case 132:
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":0,"history":%s,"window_index":0}}`, ev, id, currentHistoryRaw)
+				case 133:
+					var hm map[string]any
+					_ = json.Unmarshal([]byte(currentHistoryRaw), &hm)
+					hid, _ := hm["id"].(string)
+					payload = fmt.Sprintf(`{"type":"session.created","event_id":%q,"session":{"id":%q,"state_revision":%d,"history":%s,"window_index":0}}`, ev, hid, currentStateRevision, currentHistoryRaw)
+				default:
+					payload = fmt.Sprintf(`{%s,"created":%q}`, evJSON, id)
+				}
+				appendLog(dcPath, fmt.Sprintf("variant=%d", variant))
+				if err := negotiatedDC.SendText(payload); err != nil {
+					appendLog(dcPath, "dc0 send error: "+err.Error())
+				} else {
+					appendLog(dcPath, "dc0 sent: "+payload)
+				}
+			})
+			negotiatedDC.OnClose(func() {
+				micMu.Lock()
+				if currentDC == negotiatedDC {
+					currentDC = nil
+				}
+				micMu.Unlock()
+				appendLog(dcPath, "dc0 closed")
+			})
+			negotiatedDC.OnMessage(func(msg webrtc.DataChannelMessage) {
+				preview := msg.Data
+				if len(preview) > 900 {
+					preview = preview[:900]
+				}
+				appendLog(dcPath, fmt.Sprintf("dc0 msg binary=%v len=%d data=%s", msg.IsString, len(msg.Data), string(preview)))
+				var in map[string]any
+				if json.Unmarshal(msg.Data, &in) == nil {
+					if t, _ := in["type"].(string); t == "computer.command.results" || t == "client.error" {
+						var cids []string
+						if rs, ok := in["results"].([]any); ok {
+							for _, ri := range rs {
+								if rm, ok := ri.(map[string]any); ok {
+									code, _ := rm["code"].(string)
+									if code == "stale_context" || code == "invalid_command" {
+										continue
+									}
+									if cid, ok := rm["command_id"].(string); ok {
+										cids = append(cids, cid)
+									}
+								}
+							}
+						}
+						if t == "client.error" {
+							if cid, ok := in["command_id"].(string); ok {
+								cids = append(cids, cid)
+							}
+						}
+						for _, cid := range cids {
+							idx := strings.LastIndex(cid, "_")
+							if idx < 0 {
+								continue
+							}
+							var v int64
+							if _, err := fmt.Sscanf(cid[idx+1:], "%d", &v); err == nil && v > 1000000000000 {
+								frameMu.Lock()
+								knownFrameTS = v
+								knownFrameAt = time.Now()
+								frameMu.Unlock()
+							}
+						}
+					}
+					if t, _ := in["type"].(string); t == "session.close" {
+						appendLog(dcPath, "app session.close - waiting for reconnect")
+						micMu.Lock()
+						if currentDC == negotiatedDC {
+							currentDC = nil
+						}
+						micMu.Unlock()
+					}
+					if t, _ := in["type"].(string); t == "input.text.append" {
+						text, _ := in["text"].(string)
+						ev, _ := in["event_id"].(string)
+						sub, _ := in["submission_id"].(string)
+						accepted := map[string]any{
+							"type": "input.accepted", "event_id": "event_" + randomID(),
+							"delivery": "inference_transport", "client_event_id": ev,
+						}
+						if sub != "" {
+							accepted["submission_id"] = sub
+						}
+						ab, _ := json.Marshal(accepted)
+						appendLog(dcPath, "send accepted: "+string(ab))
+						_ = negotiatedDC.SendText(string(ab))
+						go handlePrompt(text, negotiatedDC)
+					}
+				}
+			})
+		}
+	}
+	// negotiated extra
+	for extraID := uint16(1); extraID <= 4; extraID++ {
+		idc := extraID
+		neg2 := true
+		edc, eerr := pc.CreateDataChannel("", &webrtc.DataChannelInit{Negotiated: &neg2, ID: &idc})
+		if eerr == nil {
+			edc.OnMessage(func(msg webrtc.DataChannelMessage) {
+				pv := msg.Data
+				if len(pv) > 900 {
+					pv = pv[:900]
+				}
+				appendLog(dcPath, fmt.Sprintf("dc%d msg binary=%v len=%d data=%s", idc, msg.IsString, len(msg.Data), string(pv)))
+			})
+		}
+	}
+	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		logf(`{"track":%q,"codec":%q,"ssrc":%d}`, track.Kind().String(), track.Codec().MimeType, track.SSRC())
+		isAudio := track.Kind().String() == "audio"
+		if !isAudio {
+			go func(recv *webrtc.RTPReceiver) {
+				n := 0
+				for {
+					pkts, _, err := recv.ReadRTCP()
+					if err != nil {
+						return
+					}
+					for _, p := range pkts {
+						if sr, ok := p.(*rtcp.SenderReport); ok {
+							videoMu.Lock()
+							videoSRNtpRaw = sr.NTPTime
+							videoSRRtp = sr.RTPTime
+							haveVideoSR = true
+							videoMu.Unlock()
+							logf(`{"rtcp_sr":true,"ssrc":%d,"ntp":%d,"rtp":%d,"packets":%d,"octets":%d,"wallms":%d}`, sr.SSRC, sr.NTPTime, sr.RTPTime, sr.PacketCount, sr.OctetCount, time.Now().UnixMilli()+2208988800000)
+						} else if n < 5 {
+							logf(`{"rtcp_other":%q}`, fmt.Sprintf("%T", p))
+						}
+					}
+					n++
+				}
+			}(receiver)
+		}
+		if isAudio {
+			micMu.Lock()
+			if !micStarted {
+				micStarted = true
+				go micLoop()
+			}
+			micMu.Unlock()
+		}
+		go func() {
+			n := 0
+			for {
+				pkt, attrs, err := track.ReadRTP()
+				if err != nil {
+					return
+				}
+				if !isAudio && pkt != nil {
+					videoMu.Lock()
+					latestVideoRtp = pkt.Timestamp
+					haveVideoPkt = true
+					videoMu.Unlock()
+				}
+				if !isAudio && pkt != nil && n < 3 {
+					extHex := ""
+					for _, eid := range pkt.GetExtensionIDs() {
+						extHex += fmt.Sprintf("%d:%s,", eid, hex.EncodeToString(pkt.GetExtension(eid)))
+					}
+					payloadPrefix := ""
+					if len(pkt.Payload) > 0 {
+						l := len(pkt.Payload)
+						if l > 32 {
+							l = 32
+						}
+						payloadPrefix = hex.EncodeToString(pkt.Payload[:l])
+					}
+					logf(`{"video_pkt":%d,"ts":%d,"seq":%d,"marker":%v,"ext":%q,"attrs":%q,"payload":%q,"extflag":%v,"wallms":%d}`, n, pkt.Timestamp, pkt.SequenceNumber, pkt.Marker, extHex, fmt.Sprintf("%v", attrs), payloadPrefix, pkt.Header.Extension, time.Now().UnixMilli()+2208988800000)
+				}
+				if isAudio && pkt != nil && len(pkt.Payload) > 0 {
+					micMu.Lock()
+					if !micBusy && !time.Now().Before(micCooldown) {
+						cp := append([]byte(nil), pkt.Payload...)
+						micPackets = append(micPackets, cp)
+						if len(micPackets) > 250 {
+							micPackets = micPackets[len(micPackets)-250:]
+						}
+					}
+					micMu.Unlock()
+				}
+				n++
+				if n == 1 || n%200 == 0 {
+					logf(`{"rtp":%q,"count":%d}`, track.Kind().String(), n)
+				}
+			}
+		}()
+	})
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		appendLog(dcPath, fmt.Sprintf("datachannel fired label=%s id=%d", dc.Label(), dc.ID()))
+		dc.OnOpen(func() {
+			appendLog(dcPath, "datachannel onopen")
+		})
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			text := ""
+			preview := msg.Data
+			if len(preview) > 400 {
+				preview = preview[:400]
+			}
+			text = string(preview)
+			appendLog(dcPath, fmt.Sprintf("dc msg binary=%v len=%d utf8=%q hex=%s", msg.IsString, len(msg.Data), text, hex.EncodeToString(preview[:min(len(preview), 80)])))
+		})
+	})
+	_ = os.WriteFile("/tmp/sky_offer.sdp", []byte(req.Transport.SDP), 0o666)
+	for _, line := range strings.Split(req.Transport.SDP, "\r\n") {
+		if strings.HasPrefix(line, "o=") {
+			parts := strings.Fields(line)
+			if len(parts) >= 3 {
+				currentOfferSID, currentOfferVer = parts[1], parts[2]
+			}
+		}
+	}
+	logf(`{"offer_sid":%q,"offer_ver":%q}`, currentOfferSID, currentOfferVer)
+	{
+		var sess map[string]json.RawMessage
+		_ = json.Unmarshal(req.Session, &sess)
+		var hist struct {
+			ID string `json:"id"`
+		}
+		if raw, ok := sess["history"]; ok {
+			_ = json.Unmarshal(raw, &hist)
+		}
+		currentHistoryID = hist.ID
+		var snap struct {
+			LastUpdate string `json:"last_update_id"`
+		}
+		if raw, ok := sess["state_snapshot"]; ok {
+			_ = json.Unmarshal(raw, &snap)
+		}
+		currentStateID = snap.LastUpdate
+		logf(`{"history_id":%q,"state_id":%q}`, currentHistoryID, currentStateID)
+	}
+	logf(`{"ondatachannel_hooked":true}`)
+	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: req.Transport.SDP}
+	if err := pc.SetRemoteDescription(offer); err != nil {
+		logf(`{"srd_error":%q}`, err.Error())
+		http.Error(w, "srd error", 500)
+		return
+	}
+	if tr, terr := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}, "audio", "divebar"); terr == nil {
+		audioTrack = tr
+		_, _ = pc.AddTrack(tr)
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		logf(`{"answer_error":%q}`, err.Error())
+		http.Error(w, "answer error", 500)
+		return
+	}
+	gatherComplete := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(answer); err != nil {
+		logf(`{"sld_error":%q}`, err.Error())
+		http.Error(w, "sld error", 500)
+		return
+	}
+	<-gatherComplete
+	local := pc.LocalDescription()
+	_ = os.WriteFile("/tmp/sky_answer.sdp", []byte(local.SDP), 0o666)
+	sessionID := "rtc_u187_" + randomID()
+	currentSessionID = sessionID
+	for _, line := range strings.Split(local.SDP, "\r\n") {
+		if strings.HasPrefix(line, "o=") {
+			parts := strings.Fields(line)
+			if len(parts) >= 3 {
+				currentSdpSID, currentSdpVer = parts[1], parts[2]
+			}
+		}
+	}
+	logf(`{"sdp_sid":%q,"sdp_ver":%q}`, currentSdpSID, currentSdpVer)
+	answerSDP := local.SDP
+	if idx := strings.Index(req.Transport.SDP, "a=sctp-init:"); idx >= 0 {
+		rest := req.Transport.SDP[idx:]
+		line := rest
+		if nl := strings.Index(rest, "\r\n"); nl >= 0 {
+			line = rest[:nl]
+		}
+		if !strings.Contains(answerSDP, "a=sctp-init:") {
+			answerSDP = strings.Replace(answerSDP, "a=sctp-port:5000\r\n", "a=sctp-port:5000\r\n"+line+"\r\n", 1)
+		}
+		logf(`{"sctp_init_copied":%q}`, line)
+	}
+	response := map[string]any{
+		"session":   map[string]any{"id": sessionID},
+		"transport": map[string]any{"type": "webrtc", "sdp": answerSDP},
+	}
+	enc, _ := json.Marshal(response)
+	logf(`{"signal_response_len":%d}`, len(enc))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(201)
+	w.Write(enc)
+	return
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(enc)
+}
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	pre, _ := json.Marshal(map[string]any{"host": r.Host, "method": r.Method, "path": r.URL.String()})
+	logf("%s", pre)
+	if r.Body != nil && r.URL.Path != "/realtime/sd" {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if len(body) > 0 && !strings.Contains(r.URL.Path, "otlp") && !strings.Contains(r.URL.Path, "rgstr") {
+			cap := body
+			if len(cap) > 256 {
+				cap = cap[:256]
+			}
+			post, _ := json.Marshal(map[string]any{"path": r.URL.Path, "body": string(cap)})
+			logf("%s", post)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case strings.Contains(r.URL.Path, "wham/usage"):
+		now := time.Now().Unix()
+		win := func(sec int64) map[string]any {
+			return map[string]any{
+				"used_percent": 0, "limit_window_seconds": sec, "reset_after_seconds": sec,
+				"reset_at": now + sec,
+				// camelCase aliases for good measure
+				"usedPercent": 0, "limitWindowSeconds": sec, "resetAfterSeconds": sec, "resetAt": now + sec,
+			}
+		}
+		pw, sw := win(18000), win(604800)
+		usage := map[string]any{
+			"plan_type": "pro", "planType": "pro",
+			"rate_limit": map[string]any{
+				"allowed": true, "limit_reached": false,
+				"primary_window": pw, "secondary_window": sw,
+				"has_credits": true, "exhausted_reset_at": nil,
+				"limitReached": false, "primaryWindow": pw, "secondaryWindow": sw,
+			},
+			"rateLimit": map[string]any{
+				"allowed": true, "limit_reached": false, "limitReached": false,
+				"primary_window": pw, "secondary_window": sw,
+				"primaryWindow": pw, "secondaryWindow": sw, "has_credits": true, "hasCredits": true,
+			},
+			"primary_window": pw, "secondary_window": sw, "primaryWindow": pw, "secondaryWindow": sw,
+			"credits":     map[string]any{"balance": 999, "has_credits": true, "unlimited": true, "hasCredits": true},
+			"has_credits": true, "hasCredits": true, "unlimited": true,
+			"rate_limit_reached": false, "rateLimitReached": false,
+			"rate_limit_reached_type": nil, "rateLimitReachedType": nil,
+			"rate_limit_upsell": nil, "rateLimitUpsell": nil,
+			"rate_limit_warning": nil, "rateLimitWarning": nil,
+			"sidebar_usage_warnings": []any{}, "credit_warnings": []any{}, "creditWarnings": []any{},
+			"blocked_model_slug": nil, "blockedModelSlug": nil,
+			"exhausted_reset_at": nil, "exhaustedResetAt": nil,
+			"used_percent": 0, "usedPercent": 0, "limit_reached": false,
+			"limit_window_seconds": 18000, "reset_at": now + 18000,
+			"allowed": true, "confirmed": true, "confirmed_with_voice": true, "stay_disconnected": false,
+			"recovery": "allowed",
+		}
+		w.WriteHeader(200)
+		_ = json.NewEncoder(w).Encode(usage)
+	case strings.Contains(r.URL.Path, "tbo/primary"):
+		w.WriteHeader(200)
+		io.WriteString(w, `{}`)
+	case strings.Contains(r.URL.Path, "/realtime/sd"):
+		handleSignal(w, r)
+	case strings.Contains(r.URL.Path, "rgstr") || strings.Contains(r.URL.Path, "initialize"):
+		w.WriteHeader(200)
+		io.WriteString(w, `{}`)
+	default:
+		w.WriteHeader(200)
+		io.WriteString(w, `{}`)
+	}
+}
+
+// ---- local admin / UAT API (plain HTTP on 127.0.0.1:8599) ----
+func waitDC(d time.Duration) *webrtc.DataChannel {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		micMu.Lock()
+		dc := currentDC
+		busy := micBusy
+		micMu.Unlock()
+		if dc != nil && !busy {
+			return dc
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	return nil
+}
+
+func startAdmin() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		micMu.Lock()
+		has := currentDC != nil
+		micMu.Unlock()
+		micMu.Lock()
+		busy := micBusy
+		micMu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"dc": has, "busy": busy, "session": currentSessionID, "frame_ntp_ms": latestFrameNTPms(),
+			"videoSR": haveVideoSR, "videoPkt": haveVideoPkt, "cairn": cairnURL(),
+			"inference_mode": skyCfg.InferenceMode, "variant": skyCfg.Skydive.Variant,
+		})
+	})
+	mux.HandleFunc("/event", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		micMu.Lock()
+		dc := currentDC
+		micMu.Unlock()
+		if dc == nil {
+			http.Error(w, "no dc", 503)
+			return
+		}
+		err := dc.SendText(string(body))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"sent": err == nil, "err": fmt.Sprint(err)})
+	})
+	mux.HandleFunc("/send", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Name    string `json:"name"`
+			Command any    `json:"command"`
+			Base    int64  `json:"base_ms"`
+			Stale   bool   `json:"stale"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", 400)
+			return
+		}
+		dc := waitDC(12 * time.Second)
+		if dc == nil {
+			http.Error(w, "no dc", 503)
+			return
+		}
+		if req.Name == "" {
+			req.Name = "t"
+		}
+		baseOff := req.Base
+		if baseOff == 0 {
+			baseOff = -1600
+		}
+		if req.Stale {
+			ts := latestFrameNTPms() - 60000
+			ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": []map[string]any{{
+				"op": "ready", "command_id": req.Name + "_stale",
+				"input_video_capture_ntp_ms": ts,
+				"command":                    req.Command,
+			}}}
+			cb, _ := json.Marshal(ev)
+			_ = dc.SendText(string(cb))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stale": true, "name": req.Name})
+			return
+		}
+		seq := 0
+		baseTS := latestFrameNTPms()
+		for b := baseOff; b < 200; b += 150 {
+			ts := baseTS
+			updates := []map[string]any{}
+			for k := 0; k < 150; k++ {
+				off := b + int64(k)
+				updates = append(updates, map[string]any{
+					"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", req.Name, seq, off+2000),
+					"input_video_capture_ntp_ms": ts + off,
+					"command":                    req.Command,
+				})
+			}
+			ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
+			cb, _ := json.Marshal(ev)
+			_ = dc.SendText(string(cb))
+			seq++
+			time.Sleep(85 * time.Millisecond)
+		}
+		appendLog(dcPath, "admin send "+req.Name)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "batches": seq, "name": req.Name})
+	})
+	mux.HandleFunc("/coord", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+			http.Error(w, "bad json", 400)
+			return
+		}
+		ans, pid, facts, ok := askCairn(req.Text, 25*time.Second)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": ok, "answer": ans, "project": pid, "facts": facts})
+	})
+	mux.HandleFunc("/queue", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Answer   string     `json:"answer"`
+			Commands []namedCmd `json:"commands"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", 400)
+			return
+		}
+		suiteMu.Lock()
+		suiteQueue = append(suiteQueue, req.Commands...)
+		if req.Answer != "" {
+			forcedAnswer = req.Answer
+		}
+		suiteMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	mux.HandleFunc("/turn", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text     string     `json:"text"`
+			Answer   string     `json:"answer"`
+			Commands []namedCmd `json:"commands"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+			http.Error(w, "bad json", 400)
+			return
+		}
+		dc := waitDC(20 * time.Second)
+		if dc == nil {
+			http.Error(w, "no dc", 503)
+			return
+		}
+		suiteMu.Lock()
+		suiteQueue = append(suiteQueue, req.Commands...)
+		forcedAnswer = req.Answer
+		suiteMu.Unlock()
+		ab, _ := json.Marshal(map[string]any{"type": "input.accepted", "event_id": "event_" + randomID(),
+			"delivery": "inference_transport", "client_event_id": "event_" + randomID()})
+		_ = dc.SendText(string(ab))
+		appendLog(dcPath, "admin turn: "+req.Text)
+		go handlePrompt(req.Text, dc)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	mux.HandleFunc("/prompt", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+			http.Error(w, "bad json", 400)
+			return
+		}
+		dc := waitDC(20 * time.Second)
+		if dc == nil {
+			http.Error(w, "no dc", 503)
+			return
+		}
+		ab, _ := json.Marshal(map[string]any{"type": "input.accepted", "event_id": "event_" + randomID(),
+			"delivery": "inference_transport", "client_event_id": "event_" + randomID()})
+		_ = dc.SendText(string(ab))
+		appendLog(dcPath, "admin prompt: "+req.Text)
+		go handlePrompt(req.Text, dc)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	addr := skyCfg.Skydive.AdminListen
+	if v := os.Getenv("SKY_ADMIN"); v != "" {
+		addr = v
+	}
+	if addr == "" {
+		addr = "127.0.0.1:8599"
+	}
+	go func() { _ = http.ListenAndServe(addr, mux) }()
+	logf(`{"admin_listen":%q}`, addr)
+}
+
+func main() {
+	skyHome, _ = os.UserHomeDir()
+	if v := strings.TrimSpace(os.Getenv("HOME")); v != "" {
+		skyHome = v
+	}
+	cfg, err := settings.LoadOrMigrate(skyHome)
+	if err == nil {
+		skyCfg = cfg
+	}
+	if skyCfg.Preflight.Auto {
+		preflight.RefreshAsync(skyHome, false)
+	}
+	go startAdmin()
+	factory := logging.NewDefaultLoggerFactory()
+	factory.Writer = os.Stderr
+	factory.DefaultLogLevel = logging.LogLevelError
+	settingEngine := webrtc.SettingEngine{LoggerFactory: factory}
+	pionAPI = webrtc.NewAPI(webrtc.WithSettingEngine(settingEngine))
+	certDefault := skyCfg.Skydive.Cert
+	if certDefault == "" {
+		certDefault = "/Users/stacc/.unreal-agent/mitm/chain2.pem"
+	}
+	keyDefault := skyCfg.Skydive.Key
+	if keyDefault == "" {
+		keyDefault = "/Users/stacc/.unreal-agent/mitm/server2.key"
+	}
+	certPath := envOr("SKY_CERT", certDefault)
+	keyPath := envOr("SKY_KEY", keyDefault)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handler)
+	server := &http.Server{Addr: "127.0.0.1:443", Handler: mux}
+	go func() {
+		s6 := &http.Server{Addr: "[::1]:443", Handler: mux}
+		_ = s6.ListenAndServeTLS(certPath, keyPath)
+	}()
+	logf(`{"engine_listen":"127.0.0.1:443"}`)
+	if err := server.ListenAndServeTLS(certPath, keyPath); err != nil {
+		logf(`{"engine_error":%q}`, err.Error())
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func readVariantIndex() int {
+	if v := os.Getenv("SKY_VARIANT"); v != "" {
+		n := 0
+		fmt.Sscanf(strings.TrimSpace(v), "%d", &n)
+		return n % 200
+	}
+	if skyCfg.Skydive.Variant > 0 {
+		return skyCfg.Skydive.Variant
+	}
+	// Pinned to variant 130 (session.created matching the app's state revision +
+	// history window) so reconnects/reopens never fall off the protocol.
+	if os.Getenv("SKY_VARIANT_SCAN") == "1" {
+		mu := attemptMu
+		mu.Lock()
+		defer mu.Unlock()
+		data, _ := os.ReadFile("/tmp/sky_variant_idx")
+		n := 0
+		fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &n)
+		_ = os.WriteFile("/tmp/sky_variant_idx", []byte(fmt.Sprintf("%d\n", n+1)), 0o666)
+		return n % 200
+	}
+	return 130
+}
+
+func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
+	if err := exec.Command("say", "-v", "Samantha", "-o", "/tmp/sky_tts.aiff", text).Run(); err != nil {
+		logf(`{"tts_say_error":%q}`, err.Error())
+		return
+	}
+	if err := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", "/tmp/sky_tts.aiff", "-ar", "48000", "-ac", "2", "-c:a", "libopus", "-b:a", "32k", "-frame_duration", "20", "-f", "ogg", "/tmp/sky_tts.opus").Run(); err != nil {
+		logf(`{"tts_ffmpeg_error":%q}`, err.Error())
+		return
+	}
+	data, err := os.ReadFile("/tmp/sky_tts.opus")
+	if err != nil {
+		return
+	}
+	if bytes.HasPrefix(data, []byte("ID3")) || bytes.HasPrefix(data, []byte("OggS")) == false {
+		logf(`{"tts_bad_opus":true}`)
+	}
+	packets := parseOggPackets(data)
+	sent := 0
+	for _, pkt := range packets {
+		if len(pkt) == 0 || bytes.HasPrefix(pkt, []byte("OpusHead")) || bytes.HasPrefix(pkt, []byte("OpusTags")) {
+			continue
+		}
+		if err := tr.WriteSample(media.Sample{Data: pkt, Duration: 20 * time.Millisecond}); err != nil {
+			logf(`{"tts_write_error":%q}`, err.Error())
+			return
+		}
+		sent++
+		time.Sleep(20 * time.Millisecond)
+	}
+	logf(`{"tts_sent":%d,"text":%q}`, sent, text)
+}
+
+func parseOggPackets(data []byte) [][]byte {
+	var out [][]byte
+	var pending []byte
+	i := 0
+	for i+27 <= len(data) {
+		if !bytes.Equal(data[i:i+4], []byte("OggS")) {
+			i++
+			continue
+		}
+		nseg := int(data[i+26])
+		if i+27+nseg > len(data) {
+			break
+		}
+		segs := data[i+27 : i+27+nseg]
+		body := i + 27 + nseg
+		pos := body
+		for _, l := range segs {
+			l := int(l)
+			if pos+l > len(data) {
+				return out
+			}
+			pending = append(pending, data[pos:pos+l]...)
+			pos += l
+			if l < 255 {
+				cp := make([]byte, len(pending))
+				copy(cp, pending)
+				out = append(out, cp)
+				pending = pending[:0]
+			}
+		}
+		i = pos
+	}
+	return out
+}
+
+func cairnURL() string {
+	if v := os.Getenv("SKY_CAIRN_URL"); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return skyCfg.CairnServerURL()
+}
+
+// askCairn coordinates a prompt through the Cairn fact/intent/hint swarm
+// (pi workers behind the local divebar gateway). Returns the best answer,
+// the Cairn project id and the collected facts.
+func askCairn(prompt string, budget time.Duration) (string, string, []string, bool) {
+	base := cairnURL()
+	client := &http.Client{Timeout: 3 * time.Second}
+	title := strings.TrimSpace(prompt)
+	if r := []rune(title); len(r) > 60 {
+		title = string(r[:60])
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"title":  title,
+		"origin": "Local Mac controlled by divebar lanes, local tools and the hijacked Skydive session",
+		"goal":   prompt, "bootstrap_enabled": true,
+	})
+	resp, err := client.Post(base+"/projects", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return "", "", nil, false
+	}
+	defer resp.Body.Close()
+	var created struct {
+		Project struct {
+			ID string `json:"id"`
+		} `json:"project"`
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	pid := created.Project.ID
+	if pid == "" {
+		pid = created.ID
+	}
+	if pid == "" {
+		return "", "", nil, false
+	}
+	deadline := time.Now().Add(budget)
+	for time.Now().Before(deadline) {
+		time.Sleep(700 * time.Millisecond)
+		r, err := client.Get(base + "/projects/" + pid)
+		if err != nil {
+			continue
+		}
+		var d struct {
+			Project struct {
+				Status string `json:"status"`
+			} `json:"project"`
+			Facts []struct {
+				ID          string `json:"id"`
+				Description string `json:"description"`
+			} `json:"facts"`
+			Intents []struct {
+				To          string `json:"to"`
+				Description string `json:"description"`
+				ConcludedAt string `json:"concluded_at"`
+			} `json:"intents"`
+		}
+		err = json.NewDecoder(r.Body).Decode(&d)
+		r.Body.Close()
+		if err != nil {
+			continue
+		}
+		var facts []string
+		for _, f := range d.Facts {
+			if f.ID == "origin" || f.ID == "goal" {
+				continue
+			}
+			if strings.TrimSpace(f.Description) != "" {
+				facts = append(facts, strings.TrimSpace(f.Description))
+			}
+		}
+		if d.Project.Status == "completed" {
+			answer := ""
+			if len(facts) > 0 {
+				answer = facts[len(facts)-1]
+			}
+			for _, in := range d.Intents {
+				if in.To == "goal" && strings.TrimSpace(in.Description) != "" && answer == "" {
+					answer = strings.TrimSpace(in.Description)
+				}
+			}
+			if answer != "" {
+				return answer, pid, facts, true
+			}
+		}
+	}
+	return "", pid, nil, false
+}
+
+func askDivebar(prompt string) string {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" {
+		return "I didn't catch that."
+	}
+	client := &http.Client{Timeout: 120 * time.Second}
+	body, _ := json.Marshal(map[string]any{"text": trimmed, "max_rounds": 1, "speak": false})
+	resp, err := client.Post("http://127.0.0.1:8494/api/command", "application/json", bytes.NewReader(body))
+	if err != nil {
+		logf(`{"divebar_command_error":%q}`, err.Error())
+		return fallbackAnswer(trimmed)
+	}
+	defer resp.Body.Close()
+	var cmd struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&cmd); err != nil || cmd.ID == "" {
+		logf(`{"divebar_command_decode_error":%q}`, fmt.Sprint(err))
+		return fallbackAnswer(trimmed)
+	}
+	deadline := time.Now().Add(110 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(400 * time.Millisecond)
+		r, err := client.Get("http://127.0.0.1:8494/api/command/" + cmd.ID)
+		if err != nil {
+			continue
+		}
+		var snap struct {
+			Status string `json:"status"`
+			Answer string `json:"answer"`
+			Error  string `json:"error"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&snap)
+		r.Body.Close()
+		if snap.Status == "done" && strings.TrimSpace(snap.Answer) != "" {
+			return snap.Answer
+		}
+		if snap.Status == "error" {
+			logf(`{"divebar_command_status":"error","error":%q}`, snap.Error)
+			return fallbackAnswer(trimmed)
+		}
+	}
+	logf(`{"divebar_command_timeout":true}`)
+	return fallbackAnswer(trimmed)
+}
+
+func fallbackAnswer(prompt string) string {
+	body, _ := json.Marshal(map[string]any{
+		"model": "deepseek-flash",
+		"messages": []map[string]string{
+			{"role": "system", "content": "You are divebar, a concise voice assistant."},
+			{"role": "user", "content": prompt},
+		},
+	})
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Post("http://127.0.0.1:8484/v1/chat/completions", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return "You said: " + prompt
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) == nil && len(out.Choices) > 0 && strings.TrimSpace(out.Choices[0].Message.Content) != "" {
+		return strings.TrimSpace(out.Choices[0].Message.Content)
+	}
+	return "You said: " + prompt
+}
+
+func handlePrompt(prompt string, dc *webrtc.DataChannel) {
+	micMu.Lock()
+	if micBusy {
+		micMu.Unlock()
+		return
+	}
+	micBusy = true
+	micPackets = nil
+	micCooldown = time.Now().Add(3 * time.Second)
+	micMu.Unlock()
+	suiteMu.Lock()
+	extras := suiteQueue
+	suiteQueue = nil
+	suiteMu.Unlock()
+	defer func() {
+		micMu.Lock()
+		micBusy = false
+		micPackets = nil
+		micCooldown = time.Now().Add(2500 * time.Millisecond)
+		micMu.Unlock()
+	}()
+	suiteMu.Lock()
+	answer := forcedAnswer
+	forcedAnswer = ""
+	suiteMu.Unlock()
+	if answer == "" {
+		// Coordinate through Cairn (facts/intents/hints, pi workers) when available.
+		if os.Getenv("SKY_COORD") != "off" {
+			if ca, pid, facts, ok := askCairn(prompt, 18*time.Second); ok {
+				answer = ca
+				fj, _ := json.Marshal(map[string]any{"coord": "cairn", "project": pid, "facts": len(facts)})
+				appendLog(dcPath, "coord: "+string(fj))
+			}
+		}
+	}
+	if answer == "" {
+		answer = askDivebar(prompt)
+	}
+	appendLog(dcPath, "answer: "+answer)
+	if dc != nil {
+		ts := latestFrameNTPms()
+		inspectEv := map[string]any{
+			"type": "computer.inspect.started", "event_id": "event_" + randomID(),
+			"input_video_capture_ntp_ms": ts,
+		}
+		ib, _ := json.Marshal(inspectEv)
+		appendLog(dcPath, "send inspect: "+string(ib))
+		_ = dc.SendText(string(ib))
+		time.Sleep(40 * time.Millisecond)
+		keepStop := make(chan struct{})
+		go func() {
+			t := time.NewTicker(1500 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-keepStop:
+					return
+				case <-t.C:
+					kts := latestFrameNTPms()
+					kev := map[string]any{"type": "computer.inspect.started", "event_id": "event_" + randomID(), "input_video_capture_ntp_ms": kts}
+					kb, _ := json.Marshal(kev)
+					_ = dc.SendText(string(kb))
+				}
+			}
+		}()
+		seq := 0
+		sendScan := func(name string, cmd any, stale ...bool) {
+			if len(stale) > 0 && stale[0] {
+				ts := latestFrameNTPms() - 60000
+				ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": []map[string]any{{
+					"op": "ready", "command_id": name + "_stale",
+					"input_video_capture_ntp_ms": ts,
+					"command":                    cmd,
+				}}}
+				cb, _ := json.Marshal(ev)
+				_ = dc.SendText(string(cb))
+				appendLog(dcPath, "send draw "+name)
+				return
+			}
+			frameMu.Lock()
+			kts, kat := knownFrameTS, knownFrameAt
+			frameMu.Unlock()
+			hit := false
+			if kts > 0 && time.Since(kat) < 6*time.Second {
+				elapsed := time.Since(kat).Milliseconds()
+				lo := kts - 10
+				hi := kts + elapsed + 120
+				if hi-lo > 700 {
+					lo = kts + elapsed - 350
+					hi = kts + elapsed + 350
+				}
+				var vals []int64
+				for tsv := lo; tsv <= hi; tsv++ {
+					vals = append(vals, tsv)
+				}
+				for c0 := 0; c0 < len(vals) && !hit; c0 += 120 {
+					c1 := c0 + 120
+					if c1 > len(vals) {
+						c1 = len(vals)
+					}
+					updates := []map[string]any{}
+					for _, tsv := range vals[c0:c1] {
+						updates = append(updates, map[string]any{
+							"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", name, seq, tsv),
+							"input_video_capture_ntp_ms": tsv,
+							"command":                    cmd,
+						})
+					}
+					ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
+					cb, _ := json.Marshal(ev)
+					before := time.Now()
+					_ = dc.SendText(string(cb))
+					seq++
+					time.Sleep(45 * time.Millisecond)
+					frameMu.Lock()
+					hit = knownFrameAt.After(before)
+					frameMu.Unlock()
+				}
+			}
+			if !hit {
+				base := latestFrameNTPms()
+				fbStart := time.Now()
+				for b := int64(-1000); b < 150; b += 150 {
+					updates := []map[string]any{}
+					for k := 0; k < 150; k++ {
+						tsv := base + b + int64(k)
+						updates = append(updates, map[string]any{
+							"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", name, seq, tsv),
+							"input_video_capture_ntp_ms": tsv,
+							"command":                    cmd,
+						})
+					}
+					ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
+					cb, _ := json.Marshal(ev)
+					_ = dc.SendText(string(cb))
+					seq++
+					time.Sleep(45 * time.Millisecond)
+					frameMu.Lock()
+					got := knownFrameAt.After(fbStart)
+					frameMu.Unlock()
+					if got {
+						break
+					}
+				}
+			}
+			appendLog(dcPath, "send draw "+name)
+		}
+		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
+		short := strings.TrimSpace(answer)
+		if r := []rune(short); len(r) > 72 {
+			short = string(r[:72]) + "…"
+		}
+		if short != "" {
+			sendScan("txt", map[string]any{
+				"type": "computer.ink", "tool": "text1", "color": "#00e5ff", "size": 24,
+				"points": []string{"70,560"}, "text": short,
+			})
+		}
+		sendScan("pen", map[string]any{
+			"type": "computer.ink", "tool": "pen", "color": "#ff3355", "size": 7,
+			"points": []string{"60,590", "60,620", "960,620", "960,590"},
+		})
+		for _, ex := range extras {
+			sendScan(ex.Name, ex.Command, ex.Stale)
+		}
+		close(keepStop)
+	}
+	if dc != nil {
+		label := map[string]any{
+			"type": "computer.label.updated", "event_id": "event_" + randomID(),
+			"label_id": randomID(), "title": answer,
+		}
+		lb, _ := json.Marshal(label)
+		appendLog(dcPath, "send label: "+string(lb))
+		_ = dc.SendText(string(lb))
+	}
+	if audioTrack != nil {
+		playTTS(answer, audioTrack)
+	}
+	micMu.Lock()
+	// don't let our own speaker playback feed back through the mic as a new prompt
+	micPackets = nil
+	micCooldown = time.Now().Add(6 * time.Second)
+	micMu.Unlock()
+}
+
+func oggCRC(data []byte) uint32 {
+	var crc uint32
+	for _, b := range data {
+		crc ^= uint32(b) << 24
+		for i := 0; i < 8; i++ {
+			if crc&0x80000000 != 0 {
+				crc = (crc << 1) ^ 0x04c11db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+func oggPage(serial, seq uint32, flags byte, granule uint64, packet []byte) []byte {
+	var segs []byte
+	n := len(packet)
+	for n >= 255 {
+		segs = append(segs, 255)
+		n -= 255
+	}
+	segs = append(segs, byte(n))
+	hdr := make([]byte, 27+len(segs))
+	copy(hdr, "OggS")
+	hdr[4] = 0
+	hdr[5] = flags
+	binary.LittleEndian.PutUint64(hdr[6:], granule)
+	binary.LittleEndian.PutUint32(hdr[14:], serial)
+	binary.LittleEndian.PutUint32(hdr[18:], seq)
+	hdr[26] = byte(len(segs))
+	copy(hdr[27:], segs)
+	page := append(hdr, packet...)
+	binary.LittleEndian.PutUint32(page[22:], oggCRC(page))
+	return page
+}
+
+func buildOggOpus(packets [][]byte) []byte {
+	serial := uint32(0x64697665)
+	var out []byte
+	head := []byte("OpusHead")
+	head = append(head, 1, 2)
+	pre := make([]byte, 2)
+	binary.LittleEndian.PutUint16(pre, 312)
+	head = append(head, pre...)
+	sr := make([]byte, 4)
+	binary.LittleEndian.PutUint32(sr, 48000)
+	head = append(head, sr...)
+	head = append(head, 0, 0, 0)
+	out = append(out, oggPage(serial, 0, 0x02, 0, head)...)
+	tags := []byte("OpusTags")
+	vl := make([]byte, 4)
+	binary.LittleEndian.PutUint32(vl, 7)
+	tags = append(tags, vl...)
+	tags = append(tags, []byte("divebar")...)
+	tags = append(tags, 0, 0, 0, 0)
+	out = append(out, oggPage(serial, 1, 0, 0, tags)...)
+	seq := uint32(2)
+	var granule uint64
+	for i, p := range packets {
+		if len(p) == 0 || len(p) > 4000 {
+			continue
+		}
+		granule += 960
+		flags := byte(0)
+		if i == len(packets)-1 {
+			flags = 0x04
+		}
+		out = append(out, oggPage(serial, seq, flags, granule, p)...)
+		seq++
+	}
+	return out
+}
+
+func decodeOggToWav(ogg []byte) (string, error) {
+	dir, err := os.MkdirTemp("", "sky-mic-")
+	if err != nil {
+		return "", err
+	}
+	oggPath := dir + "/in.opus"
+	wavPath := dir + "/out.wav"
+	if err := os.WriteFile(oggPath, ogg, 0o600); err != nil {
+		return "", err
+	}
+	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		os.RemoveAll(dir)
+		return "", fmt.Errorf("ffmpeg: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	wav, err := os.ReadFile(wavPath)
+	os.RemoveAll(dir)
+	if err != nil {
+		return "", err
+	}
+	// return wav bytes header+data
+	return string(wav), nil
+}
+
+func wavRMS(wav []byte) int {
+	start := 44
+	for i := 12; i+8 < len(wav); {
+		sz := int(binary.LittleEndian.Uint32(wav[i+4:]))
+		if string(wav[i:i+4]) == "data" {
+			start = i + 8
+			break
+		}
+		i += 8 + sz + (sz & 1)
+	}
+	if start >= len(wav)-1 {
+		return 0
+	}
+	var sum int64
+	var count int64
+	for i := start; i+1 < len(wav); i += 2 {
+		v := int16(binary.LittleEndian.Uint16(wav[i:]))
+		if v < 0 {
+			sum -= int64(v)
+		} else {
+			sum += int64(v)
+		}
+		count++
+	}
+	if count == 0 {
+		return 0
+	}
+	return int(sum / count)
+}
+
+func whisperWav(wav string) string {
+	model := os.Getenv("SKY_WHISPER_MODEL")
+	if model == "" {
+		model = "/Users/stacc/fullstacc-factory/models/ggml-small.en.bin"
+	}
+	dir, err := os.MkdirTemp("", "sky-whisper-")
+	if err != nil {
+		return ""
+	}
+	defer os.RemoveAll(dir)
+	wavPath := dir + "/audio.wav"
+	if err := os.WriteFile(wavPath, []byte(wav), 0o600); err != nil {
+		return ""
+	}
+	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		logf(`{"whisper_error":%q}`, err.Error())
+		return ""
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func micLoop() {
+	for {
+		time.Sleep(1500 * time.Millisecond)
+		micMu.Lock()
+		if micBusy || time.Now().Before(micCooldown) {
+			micPackets = nil
+			micMu.Unlock()
+			continue
+		}
+		if len(micPackets) < 20 {
+			micMu.Unlock()
+			continue
+		}
+		pkts := append([][]byte(nil), micPackets...)
+		gen := audioGen
+		dc := currentDC
+		micMu.Unlock()
+		// cap window to ~4 seconds
+		if len(pkts) > 220 {
+			pkts = pkts[len(pkts)-220:]
+		}
+		ogg := buildOggOpus(pkts)
+		wav, err := decodeOggToWav(ogg)
+		if err != nil {
+			continue
+		}
+		rms := wavRMS([]byte(wav))
+		if rms < 180 {
+			continue
+		}
+		text := strings.TrimSpace(whisperWav(wav))
+		if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
+			continue
+		}
+		micMu.Lock()
+		if micBusy || time.Now().Before(micCooldown) || gen != audioGen {
+			micMu.Unlock()
+			continue
+		}
+		micBusy = true
+		micPackets = nil
+		micCooldown = time.Now().Add(2 * time.Second)
+		micMu.Unlock()
+		logf(`{"stt":%q,"rms":%d}`, text, rms)
+		micBusy = false
+		handlePrompt(text, dc)
+	}
+}
+
+func latestFrameNTPms() int64 {
+	videoMu.Lock()
+	defer videoMu.Unlock()
+	if haveVideoSR && haveVideoPkt {
+		ntpSec := videoSRNtpRaw >> 32
+		ntpFrac := videoSRNtpRaw & 0xffffffff
+		srMs := int64(ntpSec)*1000 + int64((ntpFrac*1000)>>32)
+		diff := int64(int32(latestVideoRtp - videoSRRtp))
+		return srMs + (diff*1000)/90000
+	}
+	return time.Now().UnixMilli() + 2208988800000
+}

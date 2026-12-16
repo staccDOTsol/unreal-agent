@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""One-turn E2E feature UAT: queues commands, submits a real UI prompt to
+Skydive, and asserts everything executes inside that live session."""
+import json, re, time, urllib.request, sys, os, subprocess
+
+DC_LOG = "/tmp/sky_dc.log"
+ADMIN = "http://127.0.0.1:8599"
+D = os.path.dirname(os.path.abspath(__file__))
+
+FRESH = [
+    ("u_clear", {"type": "computer.annotations.clear"}),
+    ("u_pen", {"type": "computer.ink", "tool": "pen", "color": "#22ccff", "size": 6,
+               "points": ["120,180", "320,180", "320,260"]}),
+    ("u_text1", {"type": "computer.ink", "tool": "text1", "color": "#ffcc00", "size": 22,
+                 "points": ["120,300"], "text": "UAT OK"}),
+    ("u_eraser", {"type": "computer.ink", "tool": "eraser", "points": ["130,185", "150,185"]}),
+    ("u_sel", {"type": "computer.ink", "tool": "selection", "points": ["120,160", "360,280"]}),
+    ("u_task_act", {"type": "computer.task.activate", "task_id": 1}),
+    ("u_task_dis", {"type": "computer.task.dismiss", "task_id": 1}),
+    ("u_task_fin", {"type": "computer.task.finish", "task_id": 1}),
+    ("u_cc", {"type": "computer.confirm.cancel"}),
+    ("u_sleep", {"type": "computer.sleep", "ms": 50}),
+    ("u_wait", {"type": "computer.wait", "timestamp": 1.0}),
+    ("u_canvas", {"type": "computer.canvas.list"}),
+    ("u_inspect", {"type": "computer.inspect"}),
+]
+STALE = [
+    ("s_press_char", {"type": "computer.press", "character": "a"}),
+    ("s_press_key", {"type": "computer.press", "key": "a"}),
+    ("s_click", {"type": "computer.click", "x": 500, "y": 500, "button": "left"}),
+    ("s_text", {"type": "computer.text", "text": "UAT"}),
+    ("s_ink_style", {"type": "computer.ink", "tool": "pen", "color": "#ff3355", "size": 7.5,
+                     "points": ["60,60", "200,60"]}),
+    ("s_rect", {"type": "computer.rect", "from": [100, 100], "to": [200, 160], "drawing_id": "R1"}),
+]
+NEG = [
+    ("n_rect_bare", {"type": "computer.rect"}, "invalid_command"),
+    ("n_ink_bare", {"type": "computer.ink"}, "invalid_command"),
+    ("n_ink_bad", {"type": "computer.ink", "tool": "pen", "size": 16,
+                   "points": ["60,60", "120,60"]}, "Invalid pen size"),
+]
+
+
+def post(path, obj):
+    req = urllib.request.Request(ADMIN + path, data=json.dumps(obj).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=10).read())
+
+
+def log_text():
+    try:
+        return open(DC_LOG, errors="replace").read()
+    except FileNotFoundError:
+        return ""
+
+
+def statuses(prefix):
+    log = log_text()
+    out, errs = {}, []
+    for line in log.splitlines():
+        if prefix not in line:
+            continue
+        m = re.search(r'data=(\{.*\})\s*$', line)
+        if not m:
+            continue
+        try:
+            d = json.loads(m.group(1))
+        except Exception:
+            continue
+        if d.get("type") == "computer.command.results":
+            for r in d.get("results", []):
+                cid = r.get("command_id", "")
+                if cid == prefix or cid.startswith(prefix + "_"):
+                    out[cid] = r.get("status", "?") + ("/" + r["code"] if r.get("code") else "")
+        if d.get("type") == "client.error":
+            cid = d.get("command_id", "")
+            if cid == prefix or cid.startswith(prefix + "_"):
+                errs.append(d.get("message", ""))
+    return out, errs
+
+
+def main():
+    t0 = time.time()
+    report = {"tests": [], "passed": 0, "failed": 0}
+
+    def record(name, ok, detail):
+        report["tests"].append({"name": name, "ok": bool(ok), "detail": detail})
+        report["passed" if ok else "failed"] += 1
+        print(("PASS " if ok else "FAIL ") + name + " :: " + str(detail)[:140])
+
+    # wait for a live, idle session (reconnect after previous close if needed)
+    for _ in range(60):
+        try:
+            st = json.loads(urllib.request.urlopen(ADMIN + "/status", timeout=3).read())
+            if st.get("dc") and not st.get("busy"):
+                break
+        except Exception:
+            pass
+        time.sleep(0.3)
+    else:
+        print("FAIL(early): no live idle session")
+        sys.exit(1)
+
+    cmds = ([{"name": n, "command": c, "stale": False} for n, c in FRESH] +
+            [{"name": n, "command": c, "stale": True} for n, c in STALE] +
+            [{"name": n, "command": c, "stale": n != "n_ink_bad"} for n, c, _ in NEG])
+    post("/queue", {"answer": "Suite complete.", "commands": cmds})
+
+    # submit the prompt through the REAL app UI (types in launcher + Enter)
+    P = subprocess.run(["pgrep", "-f", "Skydive.app/Contents/MacOS/Skydive"], capture_output=True, text=True).stdout.split()[0]
+    ax = subprocess.run([D + "/bin/axdump", P], capture_output=True, text=True).stdout
+    if "Instructions" not in ax:
+        subprocess.run([D + "/bin/pressbtn", P, "1"], capture_output=True)
+        time.sleep(0.4)
+    subprocess.run([D + "/bin/typefocus", P, "say UAT"], capture_output=True)
+    time.sleep(0.2)
+    subprocess.run([D + "/bin/key", P, "36", "1048576"], capture_output=True)
+
+    # wait for the app's own input.text.append to reach the engine
+    t = time.time()
+    while time.time() - t < 5:
+        if "input.text.append" in log_text():
+            break
+        time.sleep(0.15)
+    else:
+        print("FAIL(early): UI prompt not submitted to engine")
+        sys.exit(1)
+    # wait for the answer turn to start (canned answer arrives near-instantly)
+    t = time.time()
+    while time.time() - t < 6:
+        if "answer: Suite complete." in log_text():
+            break
+        time.sleep(0.1)
+    else:
+        print("FAIL(early): turn did not start")
+        sys.exit(1)
+
+    # wait for all suite results; fail fast if nothing shows up in 5s
+    t = time.time()
+    while time.time() - t < 12:
+        st_any = any(statuses(n)[0] or statuses(n)[1] for n, _ in FRESH)
+        if st_any and all(statuses(n)[0] or statuses(n)[1] for n, _ in FRESH) and \
+           all(statuses(n)[0] or statuses(n)[1] for n, _ in STALE) and \
+           all(statuses(n)[0] or statuses(n)[1] for n, _, _ in NEG):
+            break
+        if not st_any and time.time() - t > 5:
+            print("FAIL(early): no command results in 5s")
+            sys.exit(1)
+        time.sleep(0.2)
+    print(f"suite results in {time.time() - t:.1f}s")
+
+    for name, cmd in FRESH:
+        st, er = statuses(name)
+        vals = list(st.values())
+        invalid = any("invalid_command" in v for v in vals) or any("Invalid Skydive command" in e for e in er)
+        executed = (any("succeeded" in v for v in vals)
+                    or any(e.startswith("Could not execute") for e in er)
+                    or any(k in v for v in vals for k in ("inspection_pending", "inspection_timeout")))
+        record(name, (not invalid) and executed,
+               {"statuses": vals[:3], "errors": [e[:110] for e in er[:2]]})
+    for name, cmd in STALE:
+        st, er = statuses(name)
+        vals = list(st.values())
+        invalid = any("invalid_command" in v for v in vals) or any("Invalid Skydive command" in e for e in er)
+        good = any("stale_context" in v for v in vals) and not invalid
+        record(name, good, {"statuses": vals[:3], "errors": [e[:110] for e in er[:2]]})
+    for name, cmd, expect in NEG:
+        st, er = statuses(name)
+        joined = " ".join(er) + " " + " ".join(st.values())
+        if expect not in joined and name == "n_ink_bad":
+            # wire-valid; needs a live match to hit the executor validator
+            pass
+        record(name, expect in joined, {"statuses": list(st.values())[:3], "errors": [e[:140] for e in er[:2]]})
+
+    report["when"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    report["elapsed_s"] = round(time.time() - t0, 1)
+    out = os.path.join(D, "uat_report.json")
+    json.dump(report, open(out, "w"), indent=1)
+    print(f"\n== SUITE: {report['passed']} passed, {report['failed']} failed in {report['elapsed_s']}s -> {out}")
+    sys.exit(0 if report["failed"] == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

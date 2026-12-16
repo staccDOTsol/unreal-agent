@@ -17,6 +17,7 @@ import (
 const (
 	lecoreMinChars    = 16384
 	lecoreRecallChars = 16384
+	lecoreRecentChars = 128 * 1024
 	lecoreK1          = 1.5
 	lecoreB           = 0.75
 )
@@ -30,7 +31,8 @@ type lecoreDoc struct {
 
 // recallLocal copies input down to what this turn needs. committedLen is the
 // first staged item. The system preamble, the staged turn, and the latest user
-// message always stay, and a tool call stays with its result. Older items are
+// message and a contiguous recent working window always stay. A tool call stays
+// with its result. Older items outside that working window are
 // documents. The highest-scoring ones that fit in lecoreRecallChars are copied
 // back in their original order.
 func recallLocal(input []llm.Item, committedLen int) ([]llm.Item, Report) {
@@ -156,12 +158,27 @@ func protectedIndexes(input []llm.Item, committedLen int) []bool {
 	for i := committedLen; i < len(input); i++ {
 		protected[i] = true
 	}
+	latestUser := -1
 	for i := len(input) - 1; i >= 0; i-- {
 		message, ok := input[i].Data.(llm.Message)
 		if ok && message.Role == llm.RoleUser {
 			protected[i] = true
+			latestUser = i
 			break
 		}
+	}
+	// Retrieval is for older material, not the model's active working state.
+	// Dropping recent plans/reasoning based on lexical overlap makes an agent
+	// repeatedly restart after reading even a few files. Keep a contiguous tail
+	// of the current request before selecting additional older documents.
+	recentChars := 0
+	for i := len(input) - 1; i > latestUser; i-- {
+		chars := itemChars(input[i])
+		if recentChars > 0 && recentChars+chars > lecoreRecentChars {
+			break
+		}
+		protected[i] = true
+		recentChars += chars
 	}
 	calls := map[string]int{}
 	for i, item := range input {
@@ -185,7 +202,7 @@ func protectedIndexes(input []llm.Item, committedLen int) []bool {
 		}
 	}
 	for i := 1; i < len(input); i++ {
-		if protected[i] && input[i].Type == llm.ItemMessage && input[i-1].Type == llm.ItemReasoning {
+		if protected[i] && (input[i].Type == llm.ItemMessage || input[i].Type == llm.ItemToolCall) && input[i-1].Type == llm.ItemReasoning {
 			protected[i-1] = true
 		}
 	}

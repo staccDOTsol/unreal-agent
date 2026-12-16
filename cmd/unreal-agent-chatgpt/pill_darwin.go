@@ -14,10 +14,10 @@ import (
 
 func startPill(sys system) {
 	exe, err := os.Executable()
-	if err != nil || sys.start == nil {
+	if err != nil || sys.Start == nil {
 		return
 	}
-	_ = sys.start(exe, "--pill")
+	_ = sys.Start(exe, "--pill")
 }
 
 func watchPill(ctx context.Context, getenv func(string) string) error {

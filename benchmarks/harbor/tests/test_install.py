@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock
 
 from harbor.environments.base import ExecResult
 
@@ -57,6 +58,19 @@ def make_agent(directory: Path) -> UnrealAgent:
 
 
 class InstallTests(unittest.TestCase):
+    def test_full_disk_does_not_rewrite_apt_sources(self):
+        with TemporaryDirectory() as temporary:
+            agent = make_agent(Path(temporary))
+            agent.ensure_system_dependencies = AsyncMock(
+                side_effect=RuntimeError(
+                    "E: You don't have enough free space in /var/cache/apt/archives/."
+                )
+            )
+            agent.exec_as_root = AsyncMock()
+            with self.assertRaisesRegex(RuntimeError, "enough free space"):
+                asyncio.run(agent.ensure_curl(object()))
+            agent.exec_as_root.assert_not_called()
+
     def test_curl_is_installed_before_the_agent_runs(self):
         with TemporaryDirectory() as temporary:
             agent = make_agent(Path(temporary))

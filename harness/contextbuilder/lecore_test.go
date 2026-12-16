@@ -2,6 +2,7 @@ package contextbuilder
 
 import (
 	"encoding/json/v2"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -53,6 +54,90 @@ func TestLocalLecoreLeavesShortContextUntouched(t *testing.T) {
 	}
 	if !strings.Contains(itemsText(result.Request.Input), "hello") {
 		t.Fatalf("input lost the message: %#v", result.Request.Input)
+	}
+}
+
+func TestLocalLecorePreservesActiveTaskProgressAcrossFileReads(t *testing.T) {
+	current := NewBuilder()
+	if err := addUser(current, "Implement the requested converter."); err != nil {
+		t.Fatal(err)
+	}
+	current.Commit()
+	const decision = "Decision: reverse the sharding permutation before concatenation."
+	current.AddModelResponse(llm.Response{Output: []llm.Item{
+		{Type: llm.ItemReasoning, Data: llm.Reasoning{Summary: []string{decision}}},
+		{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: "read-1", Name: "Bash", Arguments: `{"command":"cat kernels.py"}`}},
+	}})
+	current.AddToolResult("read-1", textResult(strings.Repeat("kernel implementation alpha beta gamma\n", 700)), false)
+	current.Commit()
+	current.AddModelResponse(llm.Response{Output: []llm.Item{
+		{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: "Next action: write convert.py using the determined layout."}},
+		{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: "read-2", Name: "Bash", Arguments: `{"command":"cat config.json"}`}},
+	}})
+	current.AddToolResult("read-2", textResult(strings.Repeat("configuration delta epsilon zeta\n", 700)), false)
+	result, err := current.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := itemsText(result.Request.Input)
+	for _, want := range []string{decision, "Next action: write convert.py", "kernel implementation", "configuration delta"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("active work lost %q after reading files", want)
+		}
+	}
+}
+
+func TestLocalLecoreRecentWindowStillBoundsLongTasks(t *testing.T) {
+	current := NewBuilder()
+	if err := addUser(current, "Inspect the workspace and implement the requested change."); err != nil {
+		t.Fatal(err)
+	}
+	current.Commit()
+	for n := 0; n < 20; n++ {
+		id := fmt.Sprintf("read-%d", n)
+		current.AddModelResponse(llm.Response{Output: []llm.Item{
+			{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: id, Name: "Bash", Arguments: fmt.Sprintf(`{"command":"cat file-%d"}`, n)}},
+		}})
+		current.AddToolResult(id, textResult(strings.Repeat(fmt.Sprintf("source%d ", n), 2500)), false)
+		current.Commit()
+	}
+	result, err := current.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := itemsText(result.Request.Input)
+	if !strings.Contains(text, "source19") || !strings.Contains(text, "source18") {
+		t.Fatal("recent file reads were omitted")
+	}
+	if len(result.Report.Changes) == 0 {
+		t.Fatal("a long task re-sent its entire history")
+	}
+	// One recalled document can exceed the older-history budget, and retaining
+	// a call/result pair can cross a window boundary. Neither means all history
+	// should be kept.
+	if chars := itemsChars(result.Request.Input); chars > 2*lecoreRecentChars {
+		t.Fatalf("request grew to %d characters despite the recent window", chars)
+	}
+}
+
+func TestLocalLecoreKeepsReasoningWithLargeLatestToolResult(t *testing.T) {
+	current := NewBuilder()
+	if err := addUser(current, "Complete the task."); err != nil {
+		t.Fatal(err)
+	}
+	current.Commit()
+	const decision = "Remember the selected permutation and continue implementation."
+	current.AddModelResponse(llm.Response{Output: []llm.Item{
+		{Type: llm.ItemReasoning, Data: llm.Reasoning{Summary: []string{decision}}},
+		{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: "large", Name: "Bash", Arguments: `{"command":"cat source"}`}},
+	}})
+	current.AddToolResult("large", textResult(strings.Repeat("source bytes\n", lecoreRecentChars/10)), false)
+	result, err := current.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(itemsText(result.Request.Input), decision) {
+		t.Fatal("retained call and result lost the reasoning that produced the call")
 	}
 }
 

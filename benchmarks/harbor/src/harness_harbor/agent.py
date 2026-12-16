@@ -13,6 +13,7 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import Agent
 
 from harness_harbor.bundle import Bundle
+from harness_harbor.subscription import subscription_env
 from harness_harbor.trajectory import convert
 
 APT_ARCHIVE_FALLBACK = (
@@ -45,10 +46,11 @@ class UnrealAgent(BaseInstalledAgent):
         if (
             not separator
             or not self._model
-            or self._provider not in {"openai", "openrouter", "fireworks_ai"}
+            or self._provider
+            not in {"openai", "openai-codex", "openrouter", "fireworks_ai"}
         ):
             raise ValueError(
-                "Model must use the openai/, openrouter/ or fireworks_ai/ prefix"
+                "Model must use openai/, openai-codex/, openrouter/ or fireworks_ai/"
             )
         # A task may declare MCP servers or a skills directory for agents that use
         # them; this integration exposes Bash and ViewImage, so they are recorded in
@@ -107,6 +109,15 @@ class UnrealAgent(BaseInstalledAgent):
         try:
             await self.ensure_system_dependencies(environment, ("curl",))
         except Exception as error:
+            if any(
+                message in str(error).lower()
+                for message in (
+                    "no space left on device",
+                    "not enough free space",
+                    "don't have enough free space",
+                )
+            ):
+                raise
             self.logger.warning(
                 "curl install failed (%s); retrying with archive.debian.org", error
             )
@@ -119,7 +130,11 @@ class UnrealAgent(BaseInstalledAgent):
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
         connection = self.model_connection
-        if not connection.api_key:
+        if self._provider == "openai-codex":
+            credentials = subscription_env(self._get_env)
+        elif connection.api_key:
+            credentials = {"UNREAL_HARNESS_LLM_API_KEY": connection.api_key}
+        else:
             raise ValueError(f"No API key configured for {self._provider}")
         logs = self.environment_logs_dir
         request = {
@@ -142,7 +157,7 @@ class UnrealAgent(BaseInstalledAgent):
             "UNREAL_HARNESS_LLM_PROVIDER": (
                 "fireworks" if self._provider == "fireworks_ai" else self._provider
             ),
-            "UNREAL_HARNESS_LLM_API_KEY": connection.api_key,
+            **credentials,
         }
         if connection.configured_base_url:
             env["UNREAL_HARNESS_LLM_BASE_URL"] = connection.configured_base_url

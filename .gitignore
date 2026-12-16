@@ -17,3 +17,25 @@ __pycache__/
 .venv/
 .ruff_cache/
 .DS_Store
+
+# private runtime state / builds (never commit credentials, configs or binaries)
+/divebar
+/skyengine
+/unreal-agent
+*.bin
+*.gguf
+config.json
+preflight.json
+selection.json
+gateway.json
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.log
+hack/skydive/bin/
+hack/skydive/uat_report.json
+hack/skydive/uat_screen.png
+third_party/cairn/.venv/
+third_party/cairn/cairn/.venv/
+third_party/cairn/**/__pycache__/

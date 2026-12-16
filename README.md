@@ -57,3 +57,23 @@ We intend to preserve these invariants:
 For example, a proxy operations manager can send serialized operations to a
 local operations manager running in a process inside a remote sandbox, allowing
 tools to execute there.
+
+
+## Monorepo layout (coordination + hijack)
+
+- `cmd/divebar` — CLI: gateway/lanes/coordinator, `swarm` (Cairn), `preflight`
+  (async startup sus), `remote deploy` (screencontroller over LAN SSH),
+  `topology`, `config`.
+- `cmd/skyengine` — Skydive realtime hijack engine (local MITM backend; ink drawing,
+  label, TTS, computer commands; reads the unified config).
+- `internal/settings` — single source of truth `~/.unreal-agent/config.json`
+  (coalesced/migrated on every startup).
+- `internal/preflight` — quick SSH+CLI+model sus with async background refresh.
+- `internal/lanes` — quadrants/one-window lanes, per-turn picking, writer lock,
+  resource governor (60 s / 5 min / 30 min cadences).
+- `internal/cairncfg` — derives Cairn port/dispatch/pi config from unified config.
+- `internal/remotes`, `internal/screencontroller` — SSH machinery + loopback
+  capture service deployed to LAN Macs.
+- `hack/skydive` — hijack UAT (`uat.sh`, fast-fail, ~20 s) + helper tools.
+- `docs/SKY_HIJACK.md`, `docs/TOPOLOGY_AND_ROUTING.md` — protocol findings, 2/4/2
+  topology spec, picking cadence, resource policy, config coalescing.

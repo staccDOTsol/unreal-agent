@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/unreallabsai/unreal-agent/internal/chatgptapp"
 )
 
 func TestClassifyLaunchAndBills(t *testing.T) {
@@ -105,21 +107,21 @@ func TestOpenInstalledChatGPT(t *testing.T) {
 	}
 	var opened []string
 	var env []string
-	sys := system{
-		goos: "darwin", goarch: "arm64", home: home,
-		getenv: func(string) string { return "" },
-		stat: func(path string) (os.FileInfo, error) {
+	sys := chatgptapp.System{
+		Goos: "darwin", Goarch: "arm64", Home: home,
+		Getenv: func(string) string { return "" },
+		Stat: func(path string) (os.FileInfo, error) {
 			if strings.Contains(path, "/Applications/") {
 				t.Fatalf("looked at the regular install: %s", path)
 			}
 			return os.Stat(path)
 		},
-		startEnv: func(got []string, name string, args ...string) error {
+		StartEnv: func(got []string, name string, args ...string) error {
 			env = got
 			opened = append([]string{name}, args...)
 			return nil
 		},
-		download: func(context.Context, string, string) error { t.Fatal("downloaded an installed app"); return nil },
+		Download: func(context.Context, string, string) error { t.Fatal("downloaded an installed app"); return nil },
 	}
 	if err := ensureChatGPT(context.Background(), sys); err != nil {
 		t.Fatal(err)
@@ -137,24 +139,24 @@ func TestDownloadThenOpenChatGPT(t *testing.T) {
 	var downloaded string
 	var commands []string
 	var launched string
-	sys := system{
-		goos: "darwin", goarch: "arm64", home: home,
-		getenv: func(string) string { return "" },
-		stat: func(path string) (os.FileInfo, error) {
+	sys := chatgptapp.System{
+		Goos: "darwin", Goarch: "arm64", Home: home,
+		Getenv: func(string) string { return "" },
+		Stat: func(path string) (os.FileInfo, error) {
 			if strings.Contains(path, "/Applications/") {
 				t.Fatalf("looked at the regular install: %s", path)
 			}
 			return os.Stat(path)
 		},
-		startEnv: func(_ []string, name string, args ...string) error {
+		StartEnv: func(_ []string, name string, args ...string) error {
 			launched = name + " " + strings.Join(args, " ")
 			return nil
 		},
-		download: func(_ context.Context, url, dest string) error {
+		Download: func(_ context.Context, url, dest string) error {
 			downloaded = url
 			return os.WriteFile(dest, []byte("dmg"), 0o644)
 		},
-		run: func(_ context.Context, _ []string, name string, args ...string) (string, error) {
+		Run: func(_ context.Context, _ []string, name string, args ...string) (string, error) {
 			commands = append(commands, name+" "+strings.Join(args, " "))
 			if name == "hdiutil" && args[0] == "attach" {
 				mount := args[4]
