@@ -12,6 +12,11 @@ on:
       - 'packaging/divebar/**'
       - '.github/workflows/divebar.yml'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create (default: divebar-<short sha>)'
+        required: false
+        type: string
 
 permissions: {}
 
@@ -155,7 +160,9 @@ jobs:
 
   publish:
     if: github.repository == 'staccDOTsol/unreal-agent'
-    needs: [linux, windows, darwin]
+    # darwin builds are signed/notarized on a macOS runner, which can sit queued
+    # for a long time; never let that hold back the linux+windows release.
+    needs: [linux, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -166,14 +173,23 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
+          name: divebar-linux
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: divebar-windows
+          path: dist
       - name: Publish divebar release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tag="divebar-${GITHUB_SHA::7}"
+          tag="${INPUT_TAG:-divebar-${GITHUB_SHA::7}}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists; refusing to clobber" >&2
+            exit 1
+          fi
           cp packaging/divebar/install.sh dist/install.sh
           chmod +x dist/install.sh
           (cd dist && sha256sum divebar_*.tar.gz divebar_*.zip > SHA256SUMS)
@@ -182,3 +198,37 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "divebar ($tag)" \
             --notes "divebar: local provider CLI + multi-lane screen-quadrant control plane. Install: curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/install.sh | sh"
+
+  publish-darwin:
+    if: github.repository == 'staccDOTsol/unreal-agent'
+    # Attaches the signed/notarized darwin tarball to the release once a macOS
+    # runner shows up; the release itself is already live from `publish`.
+    needs: [publish, darwin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: divebar-linux
+          path: dist
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: divebar-windows
+          path: dist
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: divebar-darwin
+          path: dist
+      - name: Upload darwin assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-divebar-${GITHUB_SHA::7}}"
+          (cd dist && sha256sum divebar_*.tar.gz divebar_*.zip > SHA256SUMS)
+          gh release upload "$tag" dist/divebar_darwin_*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
