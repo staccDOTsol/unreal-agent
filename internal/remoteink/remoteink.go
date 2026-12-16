@@ -12,10 +12,30 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 )
+
+// pictureWidth/pictureHeight are the Skydive picture coordinates the engine's
+// ink points live in; the overlay scales them onto the window.
+const (
+	pictureWidth  = 1024.0
+	pictureHeight = 660.0
+	maxStrokes    = 60
+)
+
+// DefaultStorePath is where mirrored strokes are persisted for inspection
+// (`grep "UAT OK" ~/.unreal-agent/ink.json`), matching the original ink_server.
+func DefaultStorePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".unreal-agent", "ink.json")
+}
 
 // Stroke is one mirrored annotation command as sent by cmd/skyengine.
 type Stroke struct {
@@ -73,14 +93,77 @@ type Surface interface {
 
 // Server keeps the mirrored annotation state and applies it to the surface.
 type Server struct {
-	mu       sync.Mutex
-	surface  Surface
-	strokes  int
-	lastTool string
+	mu        sync.Mutex
+	surface   Surface
+	storePath string
+	strokes   []Stroke
+	lastTool  string
 }
 
-// NewServer wires a Surface (may be nil for headless testing).
-func NewServer(surface Surface) *Server { return &Server{surface: surface} }
+// NewServer wires a Surface (may be nil for headless testing) and persists
+// strokes to the default store path.
+func NewServer(surface Surface) *Server { return NewServerWithStore(surface, DefaultStorePath()) }
+
+// NewServerWithStore wires a Surface with an explicit persistence path
+// ("" disables persistence).
+func NewServerWithStore(surface Surface, storePath string) *Server {
+	s := &Server{surface: surface, storePath: storePath}
+	if storePath != "" {
+		if err := os.MkdirAll(filepath.Dir(storePath), 0o755); err == nil {
+			if _, err := os.Stat(storePath); os.IsNotExist(err) {
+				_ = writeStrokes(storePath, nil)
+			}
+		}
+	}
+	return s
+}
+
+// appendHistory logs every mirrored stroke to <store dir>/ink-history.jsonl so
+// mirroring can be verified after the screen has been undrawn.
+func appendHistory(storePath string, stroke Stroke) {
+	if storePath == "" {
+		return
+	}
+	line, err := json.Marshal(stroke)
+	if err != nil {
+		return
+	}
+	hist := filepath.Join(filepath.Dir(storePath), "ink-history.jsonl")
+	f, err := os.OpenFile(hist, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
+}
+
+func writeStrokes(path string, strokes []Stroke) error {
+	if path == "" {
+		return nil
+	}
+	if strokes == nil {
+		strokes = []Stroke{}
+	}
+	data, err := json.Marshal(strokes)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "ink-*.json")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return os.Rename(name, path)
+}
 
 // Handler is the HTTP API: POST /ink and GET /health.
 func (s *Server) Handler() http.Handler {
@@ -101,7 +184,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		n := s.strokes
+		n := len(s.strokes)
 		last := s.lastTool
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -114,24 +197,33 @@ func (s *Server) apply(stroke Stroke) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if stroke.Type == "computer.annotations.clear" {
-		s.strokes = 0
+		s.strokes = nil
+		_ = writeStrokes(s.storePath, nil)
 		if s.surface != nil {
 			s.surface.Clear()
 		}
 		return
 	}
-	s.strokes++
+	s.strokes = append(s.strokes, stroke)
+	if len(s.strokes) > maxStrokes {
+		s.strokes = s.strokes[len(s.strokes)-maxStrokes:]
+	}
 	s.lastTool = stroke.Tool
+	_ = writeStrokes(s.storePath, s.strokes)
+	appendHistory(s.storePath, stroke)
 	if s.surface != nil {
 		s.surface.Add(stroke)
 	}
 }
 
+// ClearAll drops every stroke on the surface and in the store.
+func (s *Server) ClearAll() { s.apply(Stroke{Type: "computer.annotations.clear"}) }
+
 // Count is the number of strokes mirrored since the last clear.
 func (s *Server) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.strokes
+	return len(s.strokes)
 }
 
 // Serve runs the mirrored ink API on listen using the given server.

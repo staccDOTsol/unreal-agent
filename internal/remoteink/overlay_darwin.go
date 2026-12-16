@@ -13,9 +13,13 @@ void ri_overlay_clear(void);
 import "C"
 
 import (
+	"os"
+	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -58,6 +62,15 @@ func Run(listen string) error {
 	server := NewServer(darwinSurface{})
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- Serve(listen, server) }()
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		// undraw on exit: wipe the overlay and the stored strokes
+		server.ClearAll()
+		time.Sleep(200 * time.Millisecond)
+		os.Exit(0)
+	}()
 	C.ri_overlay_run()
 	return <-serveErr
 }

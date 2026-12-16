@@ -14,10 +14,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/pion/logging"
@@ -321,6 +323,14 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 				micPackets = nil
 				micCooldown = time.Time{}
 				micMu.Unlock()
+				if pendingClear.Load() {
+					go func(dc *webrtc.DataChannel) {
+						for i := 0; i < 8 && pendingClear.Load(); i++ {
+							time.Sleep(250 * time.Millisecond)
+							sendFreshCommand(dc, "clr_done", map[string]any{"type": "computer.annotations.clear"})
+						}
+					}(negotiatedDC)
+				}
 				id := currentSessionID
 				ev := "event_" + randomID()
 				ts := time.Now().Unix()
@@ -589,6 +599,7 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 					currentDC = nil
 				}
 				micMu.Unlock()
+				mirrorRemoteInk(map[string]any{"type": "computer.annotations.clear"})
 				appendLog(dcPath, "dc0 closed")
 			})
 			negotiatedDC.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -611,6 +622,9 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 										}
 										st, _ := rm["status"].(string)
 										cid, _ := rm["command_id"].(string)
+										if strings.HasPrefix(cid, "clr_done") && st == "succeeded" {
+											pendingClear.Store(false)
+										}
 										select {
 										case resultCh <- cmdResult{ID: cid, Status: st, Code: code, At: time.Now()}:
 										default:
@@ -667,6 +681,7 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 							currentDC = nil
 						}
 						micMu.Unlock()
+						mirrorRemoteInk(map[string]any{"type": "computer.annotations.clear"})
 					}
 					if t, _ := in["type"].(string); t == "input.text.append" {
 						text, _ := in["text"].(string)
@@ -1187,6 +1202,14 @@ func main() {
 		preflight.RefreshAsync(skyHome, false)
 	}
 	go startAdmin()
+	go func() {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		<-ch
+		clearAnnotations(currentDC)
+		time.Sleep(200 * time.Millisecond)
+		os.Exit(0)
+	}()
 	factory := logging.NewDefaultLoggerFactory()
 	factory.Writer = os.Stderr
 	factory.DefaultLogLevel = logging.LogLevelError
@@ -1650,6 +1673,93 @@ func planTools(prompt string) ([]namedCmd, string) {
 	return nil, ""
 }
 
+// turnGen increments on every prompt so a delayed end-of-turn clear never
+// erases the ink of a newer turn.
+var turnGen atomic.Int64
+
+// pendingClear is set when the local annotations still need undrawing; it is
+// retried on each fresh data channel because the client often closes its
+// session right as the answer finishes.
+var pendingClear atomic.Bool
+
+// freshSeq keeps sendFreshCommand command ids unique across turns.
+var freshSeq atomic.Int64
+
+// sendFreshCommand delivers one computer.commands update pinned to a live frame
+// timestamp so the client accepts it, sweeping/retrying across frames when the
+// first attempt is skipped as stale context.
+func sendFreshCommand(dc *webrtc.DataChannel, name string, cmd any) bool {
+	if dc == nil {
+		return false
+	}
+	hit := false
+	send := func(updates []map[string]any) {
+		ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
+		cb, _ := json.Marshal(ev)
+		before := time.Now()
+		_ = dc.SendText(string(cb))
+		time.Sleep(45 * time.Millisecond)
+		frameMu.Lock()
+		if knownFrameAt.After(before) {
+			hit = true
+		}
+		frameMu.Unlock()
+	}
+	build := func(base int64) []map[string]any {
+		updates := []map[string]any{}
+		for k := int64(0); k < 120; k++ {
+			tsv := base + k
+			updates = append(updates, map[string]any{
+				"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", name, freshSeq.Add(1), tsv),
+				"input_video_capture_ntp_ms": tsv,
+				"command":                    cmd,
+			})
+		}
+		return updates
+	}
+	frameMu.Lock()
+	kts, kat := knownFrameTS, knownFrameAt
+	frameMu.Unlock()
+	if kts > 0 && time.Since(kat) < 6*time.Second {
+		elapsed := time.Since(kat).Milliseconds()
+		lo := kts - 10
+		hi := kts + elapsed + 120
+		if hi-lo > 700 {
+			lo = kts + elapsed - 350
+			hi = kts + elapsed + 350
+		}
+		for c0 := lo; c0 <= hi && !hit; c0 += 120 {
+			send(build(c0))
+		}
+	}
+	if !hit {
+		for attempt := 0; attempt < 3 && !hit; attempt++ {
+			if attempt > 0 {
+				time.Sleep(120 * time.Millisecond)
+			}
+			base := latestFrameNTPms() - 350
+			for b := int64(0); b < 1150 && !hit; b += 120 {
+				send(build(base + b))
+			}
+		}
+	}
+	return hit
+}
+
+// clearAnnotations removes all ink on the local client and mirrors the clear to
+// every remote RemoteInk overlay (undraw both screens).
+func clearAnnotations(dc *webrtc.DataChannel) {
+	cmd := map[string]any{"type": "computer.annotations.clear"}
+	mirrorRemoteInk(cmd)
+	pendingClear.Store(true)
+	if dc == nil {
+		return
+	}
+	if sendFreshCommand(dc, "clr_done", cmd) {
+		appendLog(dcPath, "send draw clear")
+	}
+}
+
 func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	micMu.Lock()
 	if micBusy {
@@ -1947,8 +2057,22 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		appendLog(dcPath, "send label: "+string(lb))
 		_ = dc.SendText(string(lb))
 	}
+	gen := turnGen.Add(1)
 	if audioTrack != nil {
-		go playTTS(answer, audioTrack)
+		go func() {
+			playTTS(answer, audioTrack)
+			// undraw both screens once the answer has been spoken
+			if turnGen.Load() == gen {
+				clearAnnotations(dc)
+			}
+		}()
+	} else {
+		go func() {
+			time.Sleep(6 * time.Second)
+			if turnGen.Load() == gen {
+				clearAnnotations(dc)
+			}
+		}()
 	}
 	micMu.Lock()
 	micPackets = nil

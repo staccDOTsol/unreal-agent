@@ -60,43 +60,43 @@ static NSColor *RInkColorNamed(NSString *name, double alpha) {
   [[NSColor clearColor] set];
   NSRectFillUsingOperation(self.bounds, NSCompositingOperationCopy);
   if (gStrokes == nil) return;
+  double sx = self.bounds.size.width / 1024.0;
+  double sy = self.bounds.size.height / 660.0;
+  if (sx <= 0) sx = 1;
+  if (sy <= 0) sy = 1;
   for (RInkStroke *s in gStrokes) {
     NSArray<NSValue *> *pts = s.points;
     if (pts.count == 0) continue;
     BOOL eraser = [s.tool isEqualToString:@"eraser"];
-    NSColor *col = eraser ? [NSColor clearColor] : RInkColorNamed(s.color, 0.95);
     if ([s.tool isEqualToString:@"text1"]) {
-      NSPoint p = pts.firstObject.pointValue;
-      double sz = s.size > 0 ? s.size : 28.0;
+      NSPoint p0 = pts.firstObject.pointValue;
+      double sz = (s.size > 0 ? s.size : 28.0) * sy;
       NSDictionary *attrs = @{
         NSFontAttributeName : [NSFont boldSystemFontOfSize:sz],
         NSForegroundColorAttributeName : eraser ? [NSColor clearColor] : RInkColorNamed(s.color, 0.98),
       };
-      [s.text ?: @"" drawAtPoint:p withAttributes:attrs];
+      [s.text ?: @"" drawAtPoint:NSMakePoint(p0.x * sx, p0.y * sy) withAttributes:attrs];
       continue;
     }
-    CGFloat width = s.size > 0 ? s.size : 6.0;
+    CGFloat width = (s.size > 0 ? s.size : 6.0) * sx;
     NSBezierPath *path = [NSBezierPath bezierPath];
     path.lineWidth = width;
     path.lineCapStyle = NSLineCapStyleRound;
     path.lineJoinStyle = NSLineJoinStyleRound;
-    [path moveToPoint:pts.firstObject.pointValue];
+    NSPoint p0 = pts.firstObject.pointValue;
+    [path moveToPoint:NSMakePoint(p0.x * sx, p0.y * sy)];
     for (NSUInteger i = 1; i < pts.count; i++) {
-      [path lineToPoint:pts[i].pointValue];
+      NSPoint p = pts[i].pointValue;
+      [path lineToPoint:NSMakePoint(p.x * sx, p.y * sy)];
     }
     if (pts.count == 1) {
-      NSPoint p = pts.firstObject.pointValue;
-      [path appendBezierPathWithOvalInRect:NSMakeRect(p.x - width / 2, p.y - width / 2, width, width)];
+      [path appendBezierPathWithOvalInRect:NSMakeRect(p0.x * sx - width / 2, p0.y * sy - width / 2, width, width)];
       [path fill];
       continue;
     }
-    if (eraser) {
-      [col setStroke];
-      [path stroke];
-    } else {
-      [col setStroke];
-      [path stroke];
-    }
+    NSColor *strokeColor = eraser ? [NSColor clearColor] : RInkColorNamed(s.color, 0.95);
+    [strokeColor setStroke];
+    [path stroke];
   }
 }
 
