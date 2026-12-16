@@ -1679,16 +1679,17 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	forcedAnswer = ""
 	suiteMu.Unlock()
 	tools, toolAnswer := planTools(prompt)
+	// Agentic computer use by default: every live prompt goes through the
+	// model-driven observe -> decide -> act loop (unless an answer was forced
+	// by the UAT harness, or SKY_AGENT_OFF=1).
 	wantAgent := false
 	agentPrompt := prompt
-	if answer == "" && dc != nil {
+	if answer == "" && dc != nil && os.Getenv("SKY_AGENT_OFF") != "1" {
 		low := strings.ToLower(strings.TrimSpace(prompt))
-		if strings.HasPrefix(low, "/agent ") || os.Getenv("SKY_AGENT_AUTO") == "1" {
-			wantAgent = true
-			if strings.HasPrefix(low, "/agent ") {
-				agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
-			}
+		if strings.HasPrefix(low, "/agent ") {
+			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
 		}
+		wantAgent = true
 	}
 	if answer == "" && !wantAgent && len(tools) > 0 {
 		answer = toolAnswer
@@ -1828,7 +1829,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
 		if wantAgent {
-			ans, summary := runComputerUse(agentPrompt, sendScan, 5)
+			ans, summary := runComputerUse(agentPrompt, sendScan, 4)
 			appendLog(dcPath, "agent: "+summary)
 			if strings.TrimSpace(ans) == "" {
 				// fallback to deterministic tool router if the model failed
