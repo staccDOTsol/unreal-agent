@@ -61,6 +61,38 @@ type cmdResult struct {
 
 var resultCh = make(chan cmdResult, 256)
 
+func wrapAnswer(text string, width, maxLines int) []string {
+	text = strings.TrimSpace(strings.ReplaceAll(text, "\n", " "))
+	var lines []string
+	var cur []rune
+	for _, w := range strings.Fields(text) {
+		r := []rune(w)
+		if len(cur)+len(r)+1 > width && len(cur) > 0 {
+			lines = append(lines, string(cur))
+			cur = nil
+		}
+		if len(cur) > 0 {
+			cur = append(cur, ' ')
+		}
+		cur = append(cur, r...)
+		if len(lines) >= maxLines {
+			break
+		}
+	}
+	if len(cur) > 0 && len(lines) < maxLines {
+		lines = append(lines, string(cur))
+	}
+	if len(lines) == maxLines {
+		if rest := strings.TrimSpace(strings.Join(strings.Fields(text), " ")); len(rest) > 0 {
+			// ellipsis on last line if truncated
+			if idx := strings.Index(rest, lines[len(lines)-1]); idx >= 0 && idx+len(lines[len(lines)-1]) < len(rest)-1 {
+				lines[len(lines)-1] += "…"
+			}
+		}
+	}
+	return lines
+}
+
 var ttsUntil time.Time
 var lastAudioAt time.Time
 var frameMu sync.Mutex
@@ -1665,7 +1697,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	if answer == "" && !wantAgent {
 		// near-realtime voice path: local 9B (fast) -> gateway -> Cairn -> divebar
-		if ca, err := llmChat("You are divebar, a concise voice assistant. Reply in one short sentence.", prompt); err == nil && strings.TrimSpace(ca) != "" {
+		if ca, err := llmChat("You are divebar, a concise voice assistant. Answer naturally in 1-3 short sentences, no markdown.", prompt); err == nil && strings.TrimSpace(ca) != "" {
 			answer = strings.TrimSpace(ca)
 			appendLog(dcPath, "fast_answer")
 		}
@@ -1817,19 +1849,16 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				sendScan(t.Name, t.Command, false)
 			}
 		}
-		short := strings.TrimSpace(answer)
-		if r := []rune(short); len(r) > 72 {
-			short = string(r[:72]) + "…"
-		}
-		if short != "" {
+		lines := wrapAnswer(answer, 68, 4)
+		for i, line := range lines {
 			sendScan("txt", map[string]any{
-				"type": "computer.ink", "tool": "text1", "color": "#00e5ff", "size": 24,
-				"points": []string{"70,560"}, "text": short,
+				"type": "computer.ink", "tool": "text1", "color": "#00e5ff", "size": 22,
+				"points": []string{fmt.Sprintf("70,%d", 500+i*28)}, "text": line,
 			})
 		}
 		sendScan("pen", map[string]any{
 			"type": "computer.ink", "tool": "pen", "color": "#ff3355", "size": 7,
-			"points": []string{"60,590", "60,620", "960,620", "960,590"},
+			"points": []string{"60,620", "60,642", "960,642", "960,620"},
 		})
 		for _, ex := range extras {
 			sendScan(ex.Name, ex.Command, ex.Stale)
