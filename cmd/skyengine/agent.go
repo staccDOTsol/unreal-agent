@@ -162,6 +162,14 @@ func llmChatOld(system, user string) (string, error) {
 	return strings.TrimSpace(out.Choices[0].Message.Content), nil
 }
 
+var dsmlRE = regexp.MustCompile(`<[｜|][^>]*[｜|]>|<\|[^>]*\|>`)
+
+func cleanAnswer(s string) string {
+	s = dsmlRE.ReplaceAllString(s, " ")
+	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	return s
+}
+
 func extractActionJSON(reply string) map[string]any {
 	s := strings.TrimSpace(reply)
 	if i := strings.Index(s, "{"); i >= 0 {
@@ -192,7 +200,7 @@ func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bo
 	deadline := time.Now().Add(16 * time.Second)
 	picW, picH := pictureSize()
 	system := fmt.Sprintf(`You are a computer-use agent driving a Mac through tool calls on a %dx%d picture coordinate space.
-Reply with ONE JSON object only, no prose. Available tools:
+Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> tokens. Never output anything except the JSON object. Available tools:
 {"tool":"click","x":<int>,"y":<int>,"button":"left|right|middle","count":1}
 {"tool":"type","text":"<literal text to type into the focused element>"}
 {"tool":"press","key":"<single character or return|tab|space|escape>"}
@@ -248,8 +256,9 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 		act := extractActionJSON(reply)
 		if act == nil {
 			// model answered in prose instead of a tool call: treat as final answer
-			if strings.TrimSpace(reply) != "" && !strings.Contains(reply, "{") {
-				answers = append(answers, strings.TrimSpace(reply))
+			cleaned := cleanAnswer(reply)
+			if cleaned != "" && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "<｜") {
+				answers = append(answers, cleaned)
 				history = append(history, "final answer (prose)")
 			} else {
 				history = append(history, fmt.Sprintf("step %d: unparseable reply %q", step+1, truncRunes(reply, 80)))
@@ -284,10 +293,11 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 			time.Sleep(90 * time.Millisecond)
 		}
 	}
-	if len(answers) == 0 {
+	joined := cleanAnswer(strings.Join(answers, " "))
+	if joined == "" || strings.Contains(joined, "DSML") || strings.Contains(joined, "<｜") {
 		return "", strings.Join(history, " ; ")
 	}
-	return strings.Join(answers, " "), strings.Join(history, " ; ")
+	return joined, strings.Join(history, " ; ")
 }
 
 func actionToCommand(tool string, act map[string]any, picW, picH int) (any, string) {

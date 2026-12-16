@@ -1703,9 +1703,65 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	if answer == "" && !wantAgent {
 		// near-realtime voice path: local 9B (fast) -> gateway -> Cairn -> divebar
-		if ca, err := llmChat("You are divebar, a concise voice assistant. Answer naturally in 1-3 short sentences, no markdown.", prompt); err == nil && strings.TrimSpace(ca) != "" {
-			answer = strings.TrimSpace(ca)
-			appendLog(dcPath, "fast_answer")
+		if ca, err := llmChat("You are divebar, a concise voice assistant. Answer naturally in 1-3 short sentences, no markdown, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
+			ca = cleanAnswer(ca)
+			if ca != "" && !strings.Contains(ca, "DSML") && !strings.Contains(ca, "<｜") {
+				answer = ca
+				appendLog(dcPath, "fast_answer")
+			}
+		}
+	}
+	// Deterministic "click on <target>": resolve the target against visible OCR text
+	// and windows first (fast, accurate), instead of letting the model free-pick.
+	if answer == "" && dc != nil {
+		low := strings.ToLower(strings.TrimSpace(prompt))
+		fillers := []string{"please ", "hey skydive ", "hey skydive, ", "skydive ", "skydive, ", "hey divebar ", "divebar ", "can you ", "could you ", "i want you to ", "go and ", "just "}
+		for _, f := range fillers {
+			for strings.HasPrefix(low, f) {
+				low = strings.TrimSpace(strings.TrimPrefix(low, f))
+			}
+		}
+		clickRE := regexp.MustCompile(`^(?:click|tap)\s+(?:on\s+)?(.+)$`)
+		if m := clickRE.FindStringSubmatch(low); len(m) == 2 && !strings.Contains(low, "anything") && !strings.Contains(low, "anywhere") {
+			target := strings.TrimSpace(m[1])
+			for _, junk := range []string{"the ", "app ", "application ", "desktop app ", "window "} {
+				target = strings.TrimPrefix(target, junk)
+			}
+			target = strings.TrimSpace(strings.TrimSuffix(target, " app"))
+			if target != "" {
+				obs := observeScreen()
+				picW, picH := pictureSize()
+				best := ocrItem{}
+				found := false
+				// fuzzy: exact substring first, then first 4 chars (covers STT "cloud" -> "claude"? no; substring only)
+				for _, it := range obs.Items {
+					txt := strings.ToLower(strings.TrimSpace(it.Text))
+					if txt == "" {
+						continue
+					}
+					if strings.Contains(txt, target) || strings.Contains(target, txt) && len(txt) >= 4 {
+						best = it
+						found = true
+						break
+					}
+				}
+				if found {
+					x := clampInt(int(best.NX*float64(picW)), 2, picW-3)
+					y := clampInt(int(best.NY*float64(picH)), 2, picH-3)
+					tools = []namedCmd{{Name: "tool_click", Command: map[string]any{"type": "computer.click", "x": x, "y": y, "button": "left"}}}
+					answer = fmt.Sprintf("Clicked %s at %d,%d.", target, x, y)
+					wantAgent = false
+					appendLog(dcPath, "click_resolver: "+target)
+				} else {
+					// maybe an app name: try launching/focusing it
+					if out, err := exec.Command("open", "-a", target).CombinedOutput(); err == nil {
+						_ = out
+						answer = "Opened " + target + "."
+						wantAgent = false
+						appendLog(dcPath, "click_resolver_open: "+target)
+					}
+				}
+			}
 		}
 	}
 	if answer == "" && !wantAgent && os.Getenv("SKY_COORD") != "off" {
