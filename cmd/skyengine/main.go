@@ -62,6 +62,7 @@ type cmdResult struct {
 var resultCh = make(chan cmdResult, 256)
 
 var ttsUntil time.Time
+var lastAudioAt time.Time
 var frameMu sync.Mutex
 var knownFrameTS int64
 var knownFrameAt time.Time
@@ -735,7 +736,10 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 				}
 				if isAudio && pkt != nil && len(pkt.Payload) > 0 {
 					micMu.Lock()
-					if !micBusy && !time.Now().Before(micCooldown) {
+					// Always buffer recent speech (including while a turn is busy or
+					// briefly cooling down); only skip our own TTS echo tail.
+					if !time.Now().Before(ttsUntil) {
+						lastAudioAt = time.Now()
 						cp := append([]byte(nil), pkt.Payload...)
 						micPackets = append(micPackets, cp)
 						if len(micPackets) > 250 {
@@ -2012,6 +2016,12 @@ func micLoop() {
 			continue
 		}
 		if len(micPackets) < 20 {
+			micMu.Unlock()
+			continue
+		}
+		// end-of-speech detection: wait for a ~500ms pause so the whole
+		// utterance is transcribed (or force after ~4.5s of continuous audio)
+		if time.Since(lastAudioAt) < 500*time.Millisecond && len(micPackets) < 225 {
 			micMu.Unlock()
 			continue
 		}
