@@ -1233,6 +1233,13 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		logf(`{"tts_bad_opus":true}`)
 	}
 	packets := parseOggPackets(data)
+	audioPkts := 0
+	for _, pkt := range packets {
+		if len(pkt) > 0 && !bytes.HasPrefix(pkt, []byte("OpusHead")) && !bytes.HasPrefix(pkt, []byte("OpusTags")) {
+			audioPkts++
+		}
+	}
+	ttsUntil = time.Now().Add(time.Duration(audioPkts)*20*time.Millisecond + 650*time.Millisecond)
 	sent := 0
 	for _, pkt := range packets {
 		if len(pkt) == 0 || bytes.HasPrefix(pkt, []byte("OpusHead")) || bytes.HasPrefix(pkt, []byte("OpusTags")) {
@@ -1245,7 +1252,7 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		sent++
 		time.Sleep(20 * time.Millisecond)
 	}
-	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 900*time.Millisecond)
+	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 650*time.Millisecond)
 	logf(`{"tts_sent":%d,"text":%q}`, sent, text)
 }
 
@@ -1622,7 +1629,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	micBusy = true
 	micPackets = nil
-	micCooldown = time.Now().Add(600 * time.Millisecond)
+	micCooldown = time.Now().Add(250 * time.Millisecond)
 	micMu.Unlock()
 	suiteMu.Lock()
 	extras := suiteQueue
@@ -1839,11 +1846,11 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		_ = dc.SendText(string(lb))
 	}
 	if audioTrack != nil {
-		playTTS(answer, audioTrack)
+		go playTTS(answer, audioTrack)
 	}
 	micMu.Lock()
 	micPackets = nil
-	micCooldown = time.Now().Add(900 * time.Millisecond)
+	micCooldown = time.Now().Add(250 * time.Millisecond)
 	micMu.Unlock()
 }
 
@@ -2021,7 +2028,7 @@ func micLoop() {
 		}
 		// end-of-speech detection: wait for a ~500ms pause so the whole
 		// utterance is transcribed (or force after ~4.5s of continuous audio)
-		if time.Since(lastAudioAt) < 500*time.Millisecond && len(micPackets) < 225 {
+		if time.Since(lastAudioAt) < 380*time.Millisecond && len(micPackets) < 225 {
 			micMu.Unlock()
 			continue
 		}
