@@ -35,6 +35,27 @@ ok "session.created"
 
 echo "== one-turn E2E suite (real UI prompt -> answer -> ink -> commands -> tts)"
 python3 "$D/uat_suite.py" || die "suite (see $D/uat_report.json)"
+
+echo "== agent-in-the-loop cu smoke (obs + click)"
+sleep 2
+for i in $(seq 1 25); do
+  curl -s -m 1 http://127.0.0.1:8599/status | grep -q '"dc":true' && curl -s -m 1 http://127.0.0.1:8599/status | grep -q '"busy":false' && break
+  sleep 0.4
+done
+"$HOME/.local/bin/divebar" cu obs 2>/dev/null | grep -q '^picture ' || die "cu obs failed"
+ok "cu obs (screenshot + OCR)"
+"$HOME/.local/bin/divebar" cu click 500 330 2>/dev/null | grep -q '"ok":true' || die "cu click failed"
+ok "cu click executed (agent-driven)"
+
+echo "== remote ink overlay check (LAN SSH mac hosts)"
+for host in $(python3 -c "import json,os;c=json.load(open(os.path.expanduser('~/.unreal-agent/config.json')));print(' '.join(c.get('screencontroller',{}).get('hosts',[])))" 2>/dev/null); do
+  if timeout 10 ssh -o BatchMode=yes -o ConnectTimeout=4 "$host" "grep -q 'Suite complete' ~/.unreal-agent/ink.json" 2>/dev/null; then
+    ok "remote ink mirrored on $host"
+  else
+    die "remote ink not mirrored on $host (overlay/ink_server or TCC)"
+  fi
+done
+
 need 15 "tts_sent" grep -q 'tts_sent' "$ENG"
 ok "tts_sent"
 screencapture -x "$D/uat_screen.png" 2>/dev/null

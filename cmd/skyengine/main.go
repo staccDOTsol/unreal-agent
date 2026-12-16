@@ -1694,6 +1694,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}()
 		seq := 0
 		sendScan := func(name string, cmd any, stale ...bool) {
+			mirrorRemoteInk(cmd)
 			if len(stale) > 0 && stale[0] {
 				ts := latestFrameNTPms() - 60000
 				ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": []map[string]any{{
@@ -1747,28 +1748,30 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				}
 			}
 			if !hit {
-				base := latestFrameNTPms()
-				fbStart := time.Now()
-				for b := int64(-1000); b < 150; b += 150 {
-					updates := []map[string]any{}
-					for k := 0; k < 150; k++ {
-						tsv := base + b + int64(k)
-						updates = append(updates, map[string]any{
-							"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", name, seq, tsv),
-							"input_video_capture_ntp_ms": tsv,
-							"command":                    cmd,
-						})
+				for attempt := 0; attempt < 3 && !hit; attempt++ {
+					if attempt > 0 {
+						time.Sleep(120 * time.Millisecond)
 					}
-					ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
-					cb, _ := json.Marshal(ev)
-					_ = dc.SendText(string(cb))
-					seq++
-					time.Sleep(45 * time.Millisecond)
-					frameMu.Lock()
-					got := knownFrameAt.After(fbStart)
-					frameMu.Unlock()
-					if got {
-						break
+					base := latestFrameNTPms()
+					fbStart := time.Now()
+					for b := int64(-1000); b < 150 && !hit; b += 150 {
+						updates := []map[string]any{}
+						for k := 0; k < 150; k++ {
+							tsv := base + b + int64(k)
+							updates = append(updates, map[string]any{
+								"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", name, seq, tsv),
+								"input_video_capture_ntp_ms": tsv,
+								"command":                    cmd,
+							})
+						}
+						ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
+						cb, _ := json.Marshal(ev)
+						_ = dc.SendText(string(cb))
+						seq++
+						time.Sleep(45 * time.Millisecond)
+						frameMu.Lock()
+						hit = knownFrameAt.After(fbStart)
+						frameMu.Unlock()
 					}
 				}
 			}

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -105,6 +107,7 @@ func execCUCommand(name string, cmd any) map[string]any {
 	cidBase := fmt.Sprintf("act_%s_%d", sanitizeName(name), seq)
 	marker := cidBase + "_"
 	sentAt := time.Now()
+	mirrorRemoteInk(cmd)
 	// drain stale results so we can find ours
 drain:
 	for {
@@ -254,4 +257,44 @@ func runComputerUseAccount(goal string) (string, string) {
 		_ = execCUCommand(name, cmd)
 	}
 	return runComputerUse(goal, send, 5)
+}
+
+// mirrorRemoteInk forwards ink/clear commands to remote Mac overlays deployed
+// via `divebar remote deploy`-style RemoteInk.app + ink_server (port 8791).
+func mirrorRemoteInk(cmd any) {
+	m, ok := cmd.(map[string]any)
+	if !ok {
+		return
+	}
+	t, _ := m["type"].(string)
+	if t != "computer.ink" && t != "computer.annotations.clear" {
+		return
+	}
+	hosts := skyCfg.Screencontroller.Hosts
+	if len(hosts) == 0 {
+		return
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	for _, h := range hosts {
+		h := h
+		go func() {
+			home, _ := os.UserHomeDir()
+			args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=accept-new"}
+			if home != "" {
+				if _, err := os.Stat(home + "/.ssh/config"); err == nil {
+					args = append(args, "-F", home+"/.ssh/config")
+				}
+				if _, err := os.Stat(home + "/.ssh/id_ed25519"); err == nil {
+					args = append(args, "-i", home+"/.ssh/id_ed25519")
+				}
+			}
+			args = append(args, h, "curl -s -m 2 -X POST -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8791/ink")
+			c := exec.Command("ssh", args...)
+			c.Stdin = bytes.NewReader(b)
+			_ = c.Run()
+		}()
+	}
 }
