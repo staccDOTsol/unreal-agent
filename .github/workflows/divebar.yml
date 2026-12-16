@@ -123,13 +123,25 @@ jobs:
           security find-identity -v -p codesigning
       - name: Build, sign, and notarize divebar
         env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          if [ -z "${APPLE_ID}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD}" ] || [ -z "${APPLE_TEAM_ID}" ]; then
-            echo "APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must be set on this repo"
+          notary_args=()
+          if [ -n "${APPLE_API_KEY_P8}" ] && [ -n "${APPLE_API_KEY_ID}" ] && [ -n "${APPLE_API_ISSUER_ID}" ]; then
+            printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+            chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+            notary_args=(--key "$RUNNER_TEMP/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
+            echo "notarizing with App Store Connect API key $APPLE_API_KEY_ID"
+          elif [ -n "${APPLE_ID}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD}" ] && [ -n "${APPLE_TEAM_ID}" ]; then
+            notary_args=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+            echo "notarizing with Apple ID $APPLE_ID"
+          else
+            echo "no notary credentials on this repo (APPLE_API_KEY_P8/.. or APPLE_ID/..)"
             exit 1
           fi
           identity="$(security find-identity -v -p codesigning | awk -F '"' '/Developer ID Application/{print $2; exit}')"
@@ -148,10 +160,7 @@ jobs:
             codesign --verify --strict --verbose=2 "$stage/divebar"
             tar -czf "dist/divebar_darwin_${arch}.tar.gz" -C "$stage" divebar
             ditto -c -k --keepParent "$stage" "$RUNNER_TEMP/divebar_notarize_$arch.zip"
-            xcrun notarytool submit "$RUNNER_TEMP/divebar_notarize_$arch.zip" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" \
+            xcrun notarytool submit "$RUNNER_TEMP/divebar_notarize_$arch.zip" "${notary_args[@]}" \
               --wait
           done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -188,13 +197,15 @@ jobs:
         run: |
           set -euo pipefail
           tag="${INPUT_TAG:-divebar-${GITHUB_SHA::7}}"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release $tag already exists; refusing to clobber" >&2
-            exit 1
-          fi
           cp packaging/divebar/install.sh dist/install.sh
           chmod +x dist/install.sh
           (cd dist && sha256sum divebar_*.tar.gz divebar_*.zip > SHA256SUMS)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # already published by an earlier run: refresh the assets in place
+            gh release upload "$tag" dist/divebar_*.tar.gz dist/divebar_*.zip dist/install.sh dist/SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            exit 0
+          fi
           gh release create "$tag" dist/divebar_*.tar.gz dist/divebar_*.zip dist/install.sh dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
