@@ -123,3 +123,11 @@ Preflight reports which hosts have it live.
   answer → ink (clear/text1/pen) → 22-check feature suite → label → TTS.
 - `divebar preflight --wait --json` — CLI/SSH/model smoke report.
 - `divebar topology` + lanes `/api/topology`, `/api/pick`, `/api/gov`.
+
+## Window → quadrant mapping
+- `hack/skydive/tools/skywindows.swift` (→ `~/.unreal-agent/bin/skywindows`) lists
+  on-screen windows (app, title, bounds → display, quadrant, lane id by window center).
+- `GET /api/topology` includes `windows: [{id,app,title,x,y,w,h,display,quadrant,lane_id}]`;
+  `GET /api/windows` returns just that; `POST /api/pick {"window":"<app or title substring>"}`
+  resolves the quadrant lane that currently holds that window.
+- Remote Macs are mapped as `remote-<host>` displays with their own 4 quadrant lanes.

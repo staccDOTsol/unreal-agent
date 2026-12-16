@@ -143,6 +143,8 @@ func NewServer(manager *Manager) http.Handler {
 		case r.Method == http.MethodPost && path == "/api/sync":
 			screens := manager.Sync()
 			writeJSON(w, http.StatusOK, map[string]any{"screens": screens, "lanes": len(manager.Lanes())})
+		case r.Method == http.MethodGet && path == "/api/windows":
+			writeJSON(w, http.StatusOK, map[string]any{"window_id": manager.windowID, "windows": manager.WindowPlacements(manager.Screens())})
 		case r.Method == http.MethodGet && path == "/api/topology":
 			writeJSON(w, http.StatusOK, manager.Topology())
 		case r.Method == http.MethodPost && path == "/api/pick":
@@ -151,8 +153,18 @@ func NewServer(manager *Manager) http.Handler {
 				Quadrant *int   `json:"quadrant"`
 				X        *int   `json:"x"`
 				Y        *int   `json:"y"`
+				Window   string `json:"window"`
 			}
 			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&request)
+			if request.Window != "" {
+				lane, wp, err := manager.PickWindow(request.Window)
+				if err != nil {
+					writeAPIError(w, http.StatusNotFound, "window_not_found", err.Error())
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"lane_id": lane.ID, "screen_id": lane.ScreenID, "quadrant": lane.Quadrant, "window": wp, "window_id": manager.windowID})
+				return
+			}
 			q := 0
 			if request.Quadrant != nil {
 				q = *request.Quadrant
@@ -274,7 +286,6 @@ $('vplus').addEventListener('click',async()=>{
 });
 setInterval(refresh,700); refresh();
 </script></body></html>`
-
 
 func defaultOp(op string) string {
 	if op == "" {

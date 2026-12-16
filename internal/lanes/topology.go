@@ -15,11 +15,26 @@ import (
 // One logical lane exists per quadrant on every display (physical, remote and
 // virtual). The turn picks exactly one (display, quadrant) — never fans out.
 type Topology struct {
-	WindowID string       `json:"window_id"`
-	Picking  PickPolicy   `json:"picking"`
-	Displays []DisplayTop `json:"displays"`
-	Writer   string       `json:"writer_machine"`
-	Lanes    int          `json:"lanes"`
+	WindowID string            `json:"window_id"`
+	Picking  PickPolicy        `json:"picking"`
+	Displays []DisplayTop      `json:"displays"`
+	Windows  []WindowPlacement `json:"windows"`
+	Writer   string            `json:"writer_machine"`
+	Lanes    int               `json:"lanes"`
+}
+
+// WindowPlacement maps an on-screen window to its display + quadrant lane.
+type WindowPlacement struct {
+	ID       int     `json:"id"`
+	App      string  `json:"app"`
+	Title    string  `json:"title,omitempty"`
+	X        float64 `json:"x"`
+	Y        float64 `json:"y"`
+	W        float64 `json:"w"`
+	H        float64 `json:"h"`
+	Display  string  `json:"display"`
+	Quadrant int     `json:"quadrant"`
+	LaneID   string  `json:"lane_id"`
 }
 
 type PickPolicy struct {
@@ -81,7 +96,73 @@ func (manager *Manager) Topology() Topology {
 		t.Displays = append(t.Displays, d)
 	}
 	t.Lanes = len(lanes)
+	t.Windows = manager.WindowPlacements(screens)
 	return t
+}
+
+type rawWin struct {
+	ID    int     `json:"id"`
+	App   string  `json:"app"`
+	Title string  `json:"title"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	W     float64 `json:"w"`
+	H     float64 `json:"h"`
+}
+
+// WindowPlacements lists on-screen windows and the quadrant lane each occupies
+// (by window center) on the current topology. Uses ~/.unreal-agent/bin/skywindows.
+func (manager *Manager) WindowPlacements(screens []Screen) []WindowPlacement {
+	out := []WindowPlacement{}
+	bin := os.Getenv("SKY_WINDOWS_BIN")
+	if bin == "" {
+		home, _ := os.UserHomeDir()
+		bin = home + "/.unreal-agent/bin/skywindows"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, bin).Output()
+	if err != nil {
+		return out
+	}
+	var parsed struct {
+		Windows []rawWin `json:"windows"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return out
+	}
+	for _, w := range parsed.Windows {
+		cx, cy := w.X+w.W/2, w.Y+w.H/2
+		var target *Screen
+		for i := range screens {
+			s := &screens[i]
+			if s.Kind == "display" && cx >= 0 && cy >= 0 && cx < float64(s.Width) && cy < float64(s.Height) {
+				target = s
+				break
+			}
+		}
+		if target == nil {
+			continue
+		}
+		q := quadrantFor(*target, int(cx), int(cy))
+		out = append(out, WindowPlacement{ID: w.ID, App: w.App, Title: w.Title, X: w.X, Y: w.Y, W: w.W, H: w.H,
+			Display: target.ID, Quadrant: q, LaneID: fmt.Sprintf("%s-q%d", target.ID, q)})
+	}
+	return out
+}
+
+// PickWindow resolves the quadrant lane containing the best-matching window.
+func (manager *Manager) PickWindow(query string) (Lane, WindowPlacement, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	wins := manager.WindowPlacements(manager.Screens())
+	for _, w := range wins {
+		label := strings.ToLower(w.App + " " + w.Title)
+		if q == "" || strings.Contains(label, q) {
+			lane, err := manager.Lane(w.LaneID)
+			return lane, w, err
+		}
+	}
+	return Lane{}, WindowPlacement{}, fmt.Errorf("no window matching %q", query)
 }
 
 // quadrantFor maps a point inside a screen (top-left origin) to a row-major
