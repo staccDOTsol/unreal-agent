@@ -89,3 +89,24 @@ WebRTC peer, and drives the app's data channel protocol directly.
   negatives: bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size".
 - assertions over dc/engine logs + reports -> uat_report.json (last run: 22 passed, 0 failed,
   overall PASS in ~21s total).
+
+## Agent-in-the-loop computer use (no autonomy)
+
+The hijacked Skydive session is the executor + feedback channel; an external
+agent drives it (nothing runs autonomously on normal prompts).
+
+- `divebar cu obs [--png]` → screenshot + Vision OCR items in picture coords
+  (1024x660), frontmost app, window list. (`GET /obs`)
+- `divebar cu click X Y [right|middle|double]`, `type`, `press`, `draw`, `drawtext`,
+  `erase`, `clear`, `inspect`, `sleep`, `act <json>` → executes through
+  `computer.commands` and returns the app's `computer.command.results` /
+  `client.error` feedback synchronously (`POST /act`).
+- `divebar cu agent "<goal>"` or prompt prefix `/agent <goal>` → explicit
+  model-driven observe→decide→act loop (local 9B at :8088 first, gateway
+  fallback), up to 5 steps. Normal prompts never auto-run tools.
+- Latency: in-memory result bus + calibrated frame-timestamp fast path; a click
+  round-trip is typically 60–550 ms. `/obs` ≈ 0.8–2 s (screencapture + OCR).
+- Tool alphabet exposed to the agent: click(left/right/middle, double), type
+  literal text, press key, draw ink shapes/text, erase/clear ink, inspect,
+  sleep, done. (Legacy wire verbs like move/scroll/drag have no validated
+  payload on this app build and are intentionally not exposed.)

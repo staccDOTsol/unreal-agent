@@ -1,0 +1,368 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Computer-use agent loop: observe screen (screenshot + OCR + windows),
+// ask the model for the next tool action, execute it through the Skydive
+// computer.commands protocol, observe again, until done.
+
+type ocrItem struct {
+	Text string  `json:"text"`
+	NX   float64 `json:"nx"`
+	NY   float64 `json:"ny"`
+}
+
+type screenObs struct {
+	W       float64   `json:"w"`
+	H       float64   `json:"h"`
+	Items   []ocrItem `json:"items"`
+	App     string    `json:"app"`
+	Windows []string  `json:"windows"`
+}
+
+var screenSizeRE = regexp.MustCompile(`Screen\s+(\d+)\s*(?:×|x|X|\\u00d7)\s*(\d+)`)
+
+// pictureSize returns the app's control-picture dimensions in points
+// (parsed from the captured signaling context; fallback 1024x660).
+func pictureSize() (int, int) {
+	if data, err := os.ReadFile("/tmp/sky_last_signal.json"); err == nil {
+		if m := screenSizeRE.FindSubmatch(data); len(m) == 3 {
+			w, _ := strconv.Atoi(string(m[1]))
+			h, _ := strconv.Atoi(string(m[2]))
+			if w > 50 && h > 50 {
+				return w, h
+			}
+		}
+	}
+	return 1024, 660
+}
+
+func observeScreen() screenObs {
+	obs := screenObs{}
+	ctxCmd := exec.Command("screencapture", "-x", "-t", "png", "/tmp/sky_cu.png")
+	_ = ctxCmd.Run()
+	ocrBin := os.Getenv("SKY_OCR")
+	if ocrBin == "" {
+		home, _ := os.UserHomeDir()
+		ocrBin = home + "/.unreal-agent/bin/skyocr"
+	}
+	out, err := exec.Command(ocrBin, "/tmp/sky_cu.png").Output()
+	if err != nil {
+		return obs
+	}
+	_ = json.Unmarshal(out, &obs)
+	return obs
+}
+
+func llmChatAt(base, model string, body []byte, timeout time.Duration) (string, error) {
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Post(base+"/chat/completions", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Choices) == 0 {
+		return "", fmt.Errorf("empty reply")
+	}
+	return strings.TrimSpace(out.Choices[0].Message.Content), nil
+}
+
+func llmChat(system, user string) (string, error) {
+	model := skyCfg.Model
+	if strings.TrimSpace(model) == "" {
+		model = "deepseek-flash"
+	}
+	payload := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "system", "content": system},
+			{"role": "user", "content": user},
+		},
+		"temperature": 0.2,
+		"max_tokens":  300,
+	}
+	body, _ := json.Marshal(payload)
+	// fast path: local 9B llama-server (near-realtime agent decisions)
+	localModel := os.Getenv("SKY_AGENT_MODEL")
+	if localModel == "" {
+		localModel = "staccs-qwen35-9b-ablit-qwencoin"
+	}
+	localBase := os.Getenv("SKY_AGENT_BASE")
+	if localBase == "" {
+		localBase = "http://127.0.0.1:8088/v1"
+	}
+	localPayload := map[string]any{
+		"model": localModel,
+		"messages": []map[string]string{
+			{"role": "system", "content": system},
+			{"role": "user", "content": user},
+		},
+		"temperature": 0.2,
+		"max_tokens":  200,
+	}
+	lb, _ := json.Marshal(localPayload)
+	if reply, err := llmChatAt(localBase, localModel, lb, 4*time.Second); err == nil && reply != "" {
+		return reply, nil
+	}
+	return llmChatAt("http://"+skyCfg.Listen+"/v1", model, body, 25*time.Second)
+}
+
+func llmChatOld(system, user string) (string, error) {
+	model := skyCfg.Model
+	if strings.TrimSpace(model) == "" {
+		model = "deepseek-flash"
+	}
+	body, _ := json.Marshal(map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "system", "content": system},
+			{"role": "user", "content": user},
+		},
+		"temperature": 0.2,
+		"max_tokens":  300,
+	})
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Post("http://"+skyCfg.Listen+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Choices) == 0 {
+		return "", fmt.Errorf("empty reply")
+	}
+	return strings.TrimSpace(out.Choices[0].Message.Content), nil
+}
+
+func extractActionJSON(reply string) map[string]any {
+	s := strings.TrimSpace(reply)
+	if i := strings.Index(s, "{"); i >= 0 {
+		if j := strings.LastIndex(s, "}"); j > i {
+			s = s[i : j+1]
+		}
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(s), &m) == nil {
+		return m
+	}
+	return nil
+}
+
+var agentVerbs = regexp.MustCompile(`(?i)\b(click|tap|type|write|press|draw|scroll|drag|move the mouse|move mouse|open|launch|select|focus|erase|clear|screenshot|inspect|look at|literally|do it|go ahead|use the tool|computer use|anything)\b`)
+
+func looksLikeAction(prompt string) bool {
+	return agentVerbs.MatchString(prompt)
+}
+
+// runComputerUse drives an observe -> decide -> act loop until the model says
+// done (or maxSteps). It executes actions through sendScan and returns a
+// concise answer for TTS/ink rendering plus a log summary.
+func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
+	if maxSteps <= 0 {
+		maxSteps = 5
+	}
+	picW, picH := pictureSize()
+	system := fmt.Sprintf(`You are a computer-use agent driving a Mac through tool calls on a %dx%d picture coordinate space.
+Reply with ONE JSON object only, no prose. Available tools:
+{"tool":"click","x":<int>,"y":<int>,"button":"left|right|middle","count":1}
+{"tool":"type","text":"<literal text to type into the focused element>"}
+{"tool":"press","key":"<single character or return|tab|space|escape>"}
+{"tool":"draw","shape":"box|circle|heart|line|triangle","color":"red|green|blue|yellow|cyan|magenta|white|#rrggbb"}
+{"tool":"drawtext","text":"<short text>"}
+{"tool":"erase"} {"tool":"clear"} {"tool":"inspect"} {"tool":"sleep","ms":300}
+{"tool":"done","answer":"<short final reply to the user>"}
+Coordinates are picture pixels from the OCR list. Prefer clicking the center of a matching OCR item. One action per step.`, picW, picH)
+	history := []string{}
+	answers := []string{}
+	for step := 0; step < maxSteps; step++ {
+		obs := observeScreen()
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "GOAL: %s\n", goal)
+		if obs.App != "" {
+			fmt.Fprintf(&sb, "Frontmost app: %s\n", obs.App)
+		}
+		if len(obs.Windows) > 0 {
+			fmt.Fprintf(&sb, "Windows: %s\n", strings.Join(obs.Windows, " | ")[:min(len(strings.Join(obs.Windows, " | ")), 400)])
+		}
+		fmt.Fprintf(&sb, "Picture: %dx%d. OCR items (picture x,y: text):\n", picW, picH)
+		n := 0
+		for _, it := range obs.Items {
+			txt := strings.TrimSpace(it.Text)
+			if txt == "" {
+				continue
+			}
+			x := int(it.NX * float64(picW))
+			y := int(it.NY * float64(picH))
+			fmt.Fprintf(&sb, "%d,%d: %s\n", clampInt(x, 0, picW-1), clampInt(y, 0, picH-1), truncRunes(txt, 60))
+			n++
+			if n >= 50 {
+				break
+			}
+		}
+		if len(history) > 0 {
+			fmt.Fprintf(&sb, "Actions so far:\n%s\n", strings.Join(history, "\n"))
+		}
+		reply, err := llmChat(system, sb.String())
+		if err != nil {
+			history = append(history, "model error: "+err.Error())
+			break
+		}
+		act := extractActionJSON(reply)
+		if act == nil {
+			history = append(history, fmt.Sprintf("step %d: unparseable reply %q", step+1, truncRunes(reply, 80)))
+			break
+		}
+		tool, _ := act["tool"].(string)
+		tool = strings.ToLower(strings.TrimSpace(tool))
+		if tool == "" || tool == "done" || tool == "finish" {
+			if a, _ := act["answer"].(string); strings.TrimSpace(a) != "" {
+				answers = append(answers, strings.TrimSpace(a))
+			}
+			break
+		}
+		name := fmt.Sprintf("agent_%s%d", tool, step+1)
+		cmd, desc := actionToCommand(tool, act, picW, picH)
+		if cmd == nil {
+			history = append(history, fmt.Sprintf("step %d: unsupported tool %s", step+1, tool))
+			continue
+		}
+		sendScan(name, cmd)
+		answers = append(answers, desc)
+		history = append(history, fmt.Sprintf("step %d: %s -> %s", step+1, tool, desc))
+		if tool == "sleep" {
+			time.Sleep(50 * time.Millisecond)
+		} else {
+			time.Sleep(90 * time.Millisecond)
+		}
+	}
+	if len(answers) == 0 {
+		return "", strings.Join(history, " ; ")
+	}
+	return strings.Join(answers, " "), strings.Join(history, " ; ")
+}
+
+func actionToCommand(tool string, act map[string]any, picW, picH int) (any, string) {
+	num := func(k string, def int) int {
+		switch v := act[k].(type) {
+		case float64:
+			return int(v)
+		case string:
+			if n, err := strconv.Atoi(v); err == nil {
+				return n
+			}
+		}
+		return def
+	}
+	str := func(k string) string {
+		if v, ok := act[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	switch tool {
+	case "click":
+		x := clampInt(num("x", picW/2), 2, picW-3)
+		y := clampInt(num("y", picH/2), 2, picH-3)
+		button := strings.ToLower(str("button"))
+		if button != "right" && button != "middle" {
+			button = "left"
+		}
+		return map[string]any{"type": "computer.click", "x": x, "y": y, "button": button},
+			fmt.Sprintf("Clicked %s at %d,%d.", button, x, y)
+	case "type":
+		txt := str("text")
+		if txt == "" {
+			return nil, ""
+		}
+		return map[string]any{"type": "computer.text", "text": txt}, "Typed it."
+	case "press":
+		key := strings.ToLower(strings.TrimSpace(str("key")))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(str("character")))
+		}
+		if key == "" {
+			return nil, ""
+		}
+		if len([]rune(key)) == 1 {
+			return map[string]any{"type": "computer.press", "character": key}, "Pressed " + key + "."
+		}
+		if key == "enter" {
+			key = "return"
+		}
+		return map[string]any{"type": "computer.press", "key": key}, "Pressed " + key + "."
+	case "sleep":
+		ms := num("ms", 300)
+		if ms < 50 {
+			ms = 50
+		}
+		if ms > 5000 {
+			ms = 5000
+		}
+		return map[string]any{"type": "computer.sleep", "ms": ms}, fmt.Sprintf("Slept %dms.", ms)
+	case "inspect":
+		return map[string]any{"type": "computer.inspect"}, "Inspecting."
+	case "clear":
+		return map[string]any{"type": "computer.annotations.clear"}, "Cleared."
+	case "erase":
+		return map[string]any{"type": "computer.ink", "tool": "eraser", "points": []string{"200,200", "800,500"}}, "Erased."
+	case "draw":
+		shape := strings.ToLower(str("shape"))
+		if shape == "" {
+			shape = "box"
+		}
+		color := parseColor(strings.ToLower(str("color")), str("color"))
+		return map[string]any{"type": "computer.ink", "tool": "pen", "color": color, "size": 7, "points": shapePoints(shape)},
+			"Drew a " + shape + "."
+	case "drawtext":
+		txt := str("text")
+		if txt == "" {
+			return nil, ""
+		}
+		color := parseColor(strings.ToLower(str("color")), str("color"))
+		return map[string]any{"type": "computer.ink", "tool": "text1", "color": color, "size": 28, "points": []string{"180,260"}, "text": txt},
+			"Drew the text."
+	}
+	return nil, ""
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func truncRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}

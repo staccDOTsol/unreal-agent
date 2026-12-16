@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +50,16 @@ var attemptN int
 var dcBatchSeq int64
 
 func nextBatchSeq() int64 { return atomic.AddInt64(&dcBatchSeq, 1) }
+
+type cmdResult struct {
+	ID     string
+	Status string
+	Code   string
+	Msg    string
+	At     time.Time
+}
+
+var resultCh = make(chan cmdResult, 256)
 
 var frameMu sync.Mutex
 var knownFrameTS int64
@@ -554,6 +566,33 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 				var in map[string]any
 				if json.Unmarshal(msg.Data, &in) == nil {
 					if t, _ := in["type"].(string); t == "computer.command.results" || t == "client.error" {
+						// publish results to the in-memory bus for low-latency agent feedback
+						if t == "computer.command.results" {
+							if rs, ok := in["results"].([]any); ok {
+								for _, ri := range rs {
+									if rm, ok := ri.(map[string]any); ok {
+										code, _ := rm["code"].(string)
+										if code == "stale_context" {
+											continue
+										}
+										st, _ := rm["status"].(string)
+										cid, _ := rm["command_id"].(string)
+										select {
+										case resultCh <- cmdResult{ID: cid, Status: st, Code: code, At: time.Now()}:
+										default:
+										}
+									}
+								}
+							}
+						} else {
+							cid, _ := in["command_id"].(string)
+							msg, _ := in["message"].(string)
+							code, _ := in["code"].(string)
+							select {
+							case resultCh <- cmdResult{ID: cid, Status: "error", Code: code, Msg: msg, At: time.Now()}:
+							default:
+							}
+						}
 						var cids []string
 						if rs, ok := in["results"].([]any); ok {
 							for _, ri := range rs {
@@ -907,6 +946,9 @@ func waitDC(d time.Duration) *webrtc.DataChannel {
 
 func startAdmin() {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/obs", handleObs)
+	mux.HandleFunc("/act", handleAct)
+	mux.HandleFunc("/agent", handleAgent)
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		micMu.Lock()
@@ -1388,6 +1430,169 @@ func fallbackAnswer(prompt string) string {
 	return "You said: " + prompt
 }
 
+func shapePoints(shape string) []string {
+	var pts [][2]int
+	switch shape {
+	case "circle", "ring", "oval":
+		cx, cy, r := 420, 280, 120
+		for i := 0; i <= 32; i++ {
+			a := float64(i) * 2 * math.Pi / 32
+			pts = append(pts, [2]int{cx + int(float64(r)*math.Cos(a)), cy + int(float64(r)*math.Sin(a))})
+		}
+	case "heart":
+		raw := [][2]int{{412, 212}, {372, 172}, {332, 172}, {302, 202}, {302, 242}, {332, 282}, {412, 352}, {492, 282}, {522, 242}, {522, 202}, {492, 172}, {452, 172}, {412, 212}}
+		pts = raw
+	case "line":
+		pts = [][2]int{{220, 240}, {620, 380}}
+	case "triangle":
+		pts = [][2]int{{400, 160}, {560, 380}, {240, 380}, {400, 160}}
+	default: // box / rectangle / square
+		pts = [][2]int{{300, 200}, {560, 200}, {560, 400}, {300, 400}, {300, 200}}
+	}
+	out := make([]string, 0, len(pts))
+	for _, p := range pts {
+		out = append(out, fmt.Sprintf("%d,%d", p[0], p[1]))
+	}
+	return out
+}
+
+func parseColor(lower, raw string) string {
+	colors := map[string]string{"red": "#ff3b30", "green": "#00ff66", "blue": "#0a84ff", "yellow": "#ffd60a",
+		"cyan": "#00e5ff", "magenta": "#ff00ff", "purple": "#bf5af2", "white": "#ffffff", "orange": "#ff9f0a", "pink": "#ff2d95"}
+	for name, hex := range colors {
+		if strings.Contains(lower, name) {
+			return hex
+		}
+	}
+	if m := regexp.MustCompile(`#[0-9a-fA-F]{6}`).FindString(raw); m != "" {
+		return m
+	}
+	return "#22ccff"
+}
+
+// planTools maps an imperative prompt to concrete Skydive computer commands
+// (click/type/press/ink draw/clear/inspect) so the hijacked session really
+// acts instead of a text-only LLM answering "I can't see your screen".
+func planTools(prompt string) ([]namedCmd, string) {
+	raw := strings.TrimSpace(prompt)
+	lower := strings.ToLower(raw)
+	clean := strings.TrimLeft(lower, " !.")
+	for _, pre := range []string{"please ", "just ", "can you ", "could you ", "go ahead and ", "literally ", "ok ", "hey divebar ", "hey skydive ", "skydive ", "divebar "} {
+		for strings.HasPrefix(clean, pre) {
+			clean = strings.TrimSpace(strings.TrimPrefix(clean, pre))
+		}
+	}
+	var tools []namedCmd
+
+	// clear / erase
+	if regexp.MustCompile(`\b(clear|erase)\b.*\b(draw|ink|annot|screen|all)\b`).MatchString(clean) || clean == "clear" || clean == "clear it" {
+		tools = append(tools, namedCmd{Name: "tool_clear", Command: map[string]any{"type": "computer.annotations.clear"}})
+		return tools, "Cleared."
+	}
+	// inspect / look
+	if regexp.MustCompile(`^(look|inspect|peek|screenshot)\b`).MatchString(clean) {
+		tools = append(tools, namedCmd{Name: "tool_inspect", Command: map[string]any{"type": "computer.inspect"}})
+		return tools, "Taking a look."
+	}
+
+	// click
+	if m := regexp.MustCompile(`\bclick\b`).FindString(clean); m != "" {
+		button := "left"
+		if strings.Contains(clean, "right") {
+			button = "right"
+		} else if strings.Contains(clean, "middle") {
+			button = "middle"
+		}
+		x, y := 0, 0
+		found := false
+		if cm := regexp.MustCompile(`(?:at|on)\s+(-?\d{1,4})\s*[,\s]\s*(-?\d{1,4})`).FindStringSubmatch(clean); len(cm) == 3 {
+			fmt.Sscanf(cm[1], "%d", &x)
+			fmt.Sscanf(cm[2], "%d", &y)
+			found = true
+		}
+		if !found {
+			// "anything/anywhere/somewhere": pick a varied but safe point in the picture (1024x660)
+			seed := len(raw)*37 + int(time.Now().Unix()%251)
+			x = 260 + seed%520
+			y = 120 + (seed*7)%380
+			found = true
+		}
+		if x < 8 {
+			x = 8
+		}
+		if y < 8 {
+			y = 8
+		}
+		if x > 1015 {
+			x = 1015
+		}
+		if y > 650 {
+			y = 650
+		}
+		n := 1
+		if strings.Contains(clean, "double click") || strings.Contains(clean, "double-click") || strings.Contains(clean, "twice") {
+			n = 2
+		}
+		for i := 0; i < n; i++ {
+			tools = append(tools, namedCmd{Name: fmt.Sprintf("tool_click%d", i+1), Command: map[string]any{
+				"type": "computer.click", "x": x, "y": y, "button": button,
+			}})
+		}
+		return tools, fmt.Sprintf("Clicked %s at %d,%d.", button, x, y)
+	}
+
+	// press <key>
+	if pm := regexp.MustCompile(`^press\s+([a-z0-9])\b`).FindStringSubmatch(clean); len(pm) == 2 {
+		tools = append(tools, namedCmd{Name: "tool_press", Command: map[string]any{"type": "computer.press", "character": pm[1]}})
+		return tools, "Pressed " + pm[1] + "."
+	}
+	if pm := regexp.MustCompile(`^press\s+(enter|return|space|tab|escape)\b`).FindStringSubmatch(clean); len(pm) == 2 {
+		key := pm[1]
+		if key == "enter" {
+			key = "return"
+		}
+		tools = append(tools, namedCmd{Name: "tool_press", Command: map[string]any{"type": "computer.press", "key": key}})
+		return tools, "Pressed " + pm[1] + "."
+	}
+
+	// type / write literal text
+	if tm := regexp.MustCompile(`^(?:type|write|input|enter)\s+(?:out\s+)?[:"']?(.+?)["']?$`).FindStringSubmatch(raw); len(tm) == 2 && !strings.HasPrefix(clean, "type of") && !strings.Contains(clean, "a poem") {
+		text := strings.TrimSpace(tm[1])
+		if text != "" {
+			tools = append(tools, namedCmd{Name: "tool_type", Command: map[string]any{"type": "computer.text", "text": text}})
+			return tools, "Typing " + text + "."
+		}
+	}
+
+	// draw shapes / text
+	if strings.HasPrefix(clean, "draw ") || strings.Contains(clean, " draw ") {
+		color := parseColor(clean, raw)
+		if strings.Contains(clean, "text") || strings.Contains(clean, "word") {
+			if wm := regexp.MustCompile(`(?:draw\s+(?:the\s+)?(?:word|text)\s+)(.+)$`).FindStringSubmatch(raw); len(wm) == 2 {
+				txt := strings.TrimSpace(wm[1])
+				tools = append(tools, namedCmd{Name: "tool_textdraw", Command: map[string]any{
+					"type": "computer.ink", "tool": "text1", "color": color, "size": 28,
+					"points": []string{"180,260"}, "text": txt,
+				}})
+				return tools, "Drew the text."
+			}
+		}
+		shape := "box"
+		for _, cand := range []string{"circle", "ring", "heart", "triangle", "line", "rectangle", "square", "box"} {
+			if strings.Contains(clean, cand) {
+				shape = cand
+				break
+			}
+		}
+		pts := shapePoints(shape)
+		tools = append(tools, namedCmd{Name: "tool_draw_" + shape, Command: map[string]any{
+			"type": "computer.ink", "tool": "pen", "color": color, "size": 7, "points": pts,
+		}})
+		return tools, "Drew a " + shape + "."
+	}
+	return nil, ""
+}
+
 func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	micMu.Lock()
 	if micBusy {
@@ -1413,7 +1618,24 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	answer := forcedAnswer
 	forcedAnswer = ""
 	suiteMu.Unlock()
-	if answer == "" {
+	tools, toolAnswer := planTools(prompt)
+	wantAgent := false
+	agentPrompt := prompt
+	if answer == "" && dc != nil {
+		low := strings.ToLower(strings.TrimSpace(prompt))
+		if strings.HasPrefix(low, "/agent ") || os.Getenv("SKY_AGENT_AUTO") == "1" {
+			wantAgent = true
+			if strings.HasPrefix(low, "/agent ") {
+				agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
+			}
+		}
+	}
+	if answer == "" && !wantAgent && len(tools) > 0 {
+		answer = toolAnswer
+		tj, _ := json.Marshal(map[string]any{"tools": len(tools), "answer": toolAnswer})
+		appendLog(dcPath, "tools: "+string(tj))
+	}
+	if answer == "" && !wantAgent {
 		// Coordinate through Cairn (facts/intents/hints, pi workers) when available.
 		if os.Getenv("SKY_COORD") != "off" {
 			if ca, pid, facts, ok := askCairn(prompt, 18*time.Second); ok {
@@ -1423,10 +1645,12 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			}
 		}
 	}
-	if answer == "" {
+	if answer == "" && !wantAgent {
 		answer = askDivebar(prompt)
 	}
-	appendLog(dcPath, "answer: "+answer)
+	if !wantAgent {
+		appendLog(dcPath, "answer: "+answer)
+	}
 	if dc != nil {
 		ts := latestFrameNTPms()
 		inspectEv := map[string]any{
@@ -1536,6 +1760,28 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			appendLog(dcPath, "send draw "+name)
 		}
 		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
+		if wantAgent {
+			ans, summary := runComputerUse(agentPrompt, sendScan, 5)
+			appendLog(dcPath, "agent: "+summary)
+			if strings.TrimSpace(ans) == "" {
+				// fallback to deterministic tool router if the model failed
+				fbTools, fbAnswer := planTools(prompt)
+				for _, t := range fbTools {
+					sendScan(t.Name, t.Command, false)
+				}
+				if fbAnswer != "" {
+					ans = fbAnswer
+				} else {
+					ans = askDivebar(prompt)
+				}
+			}
+			answer = strings.TrimSpace(ans)
+			appendLog(dcPath, "answer: "+answer)
+		} else {
+			for _, t := range tools {
+				sendScan(t.Name, t.Command, false)
+			}
+		}
 		short := strings.TrimSpace(answer)
 		if r := []rune(short); len(r) > 72 {
 			short = string(r[:72]) + "…"

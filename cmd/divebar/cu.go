@@ -1,0 +1,177 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/unreallabsai/unreal-agent/internal/settings"
+)
+
+// cuCommand is the agent-in-the-loop computer-use driver: the agent observes
+// via `divebar cu obs` and acts via `divebar cu click/type/...`, getting the
+// executed command feedback back synchronously. Nothing autonomous here.
+func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
+	cfg, err := settings.LoadOrMigrate(home)
+	if err != nil {
+		fmt.Fprintf(stderr, "divebar: %v\n", err)
+		return 1
+	}
+	base := "http://" + cfg.Skydive.AdminListen
+	if v := os.Getenv("SKY_ADMIN_URL"); v != "" {
+		base = strings.TrimRight(v, "/")
+	}
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|double] | dblclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | act <json> | agent <goal> | raw <json>")
+		return 2
+	}
+	sub := args[0]
+	rest := args[1:]
+	client := &http.Client{Timeout: 60 * time.Second}
+	switch sub {
+	case "obs":
+		url := base + "/obs"
+		for _, a := range rest {
+			if a == "--png" {
+				url += "?png=1"
+			}
+		}
+		body, err := httpGet(client, url)
+		if err != nil {
+			fmt.Fprintf(stderr, "divebar cu obs: %v\n", err)
+			return 1
+		}
+		var obs struct {
+			PictureW int      `json:"picture_w"`
+			PictureH int      `json:"picture_h"`
+			App      string   `json:"app"`
+			Windows  []string `json:"windows"`
+			Items    []struct {
+				Text string `json:"text"`
+				X    int    `json:"x"`
+				Y    int    `json:"y"`
+			} `json:"items"`
+		}
+		_ = json.Unmarshal(body, &obs)
+		fmt.Fprintf(stdout, "picture %dx%d app=%s\n", obs.PictureW, obs.PictureH, obs.App)
+		if len(obs.Windows) > 0 {
+			fmt.Fprintf(stdout, "windows: %s\n", strings.Join(obs.Windows, " | "))
+		}
+		for _, it := range obs.Items {
+			fmt.Fprintf(stdout, "%4d,%4d  %s\n", it.X, it.Y, it.Text)
+		}
+		return 0
+	case "click", "dblclick", "rightclick":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "usage: divebar cu click <x> <y> [right|middle|double]")
+			return 2
+		}
+		x, _ := strconv.Atoi(rest[0])
+		y, _ := strconv.Atoi(rest[1])
+		button := "left"
+		count := 1
+		for _, a := range rest[2:] {
+			switch strings.ToLower(a) {
+			case "right":
+				button = "right"
+			case "middle":
+				button = "middle"
+			case "double":
+				count = 2
+			}
+		}
+		if sub == "dblclick" {
+			count = 2
+		}
+		if sub == "rightclick" {
+			button = "right"
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "click", "tool": "click", "x": x, "y": y, "button": button, "count": count})
+	case "type", "write":
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "type", "tool": "type", "text": strings.Join(rest, " ")})
+	case "press":
+		if len(rest) == 0 {
+			fmt.Fprintln(stderr, "usage: divebar cu press <key>")
+			return 2
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "press", "tool": "press", "key": rest[0]})
+	case "draw":
+		if len(rest) == 0 {
+			fmt.Fprintln(stderr, "usage: divebar cu draw <shape> [color]")
+			return 2
+		}
+		color := ""
+		if len(rest) > 1 {
+			color = rest[1]
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "draw", "tool": "draw", "shape": rest[0], "color": color})
+	case "drawtext":
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "drawtext", "tool": "drawtext", "text": strings.Join(rest, " ")})
+	case "erase", "clear", "inspect":
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": sub, "tool": sub})
+	case "sleep":
+		ms := 300
+		if len(rest) > 0 {
+			ms, _ = strconv.Atoi(rest[0])
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "sleep", "tool": "sleep", "ms": ms})
+	case "act":
+		var req map[string]any
+		if json.Unmarshal([]byte(strings.Join(rest, " ")), &req) != nil {
+			fmt.Fprintln(stderr, "divebar cu act: invalid json")
+			return 2
+		}
+		body, _ := json.Marshal(req)
+		return cuPost(client, base+"/act", body, stdout, stderr)
+	case "agent":
+		body, _ := json.Marshal(map[string]any{"text": strings.Join(rest, " ")})
+		return cuPost(client, base+"/agent", body, stdout, stderr)
+	case "raw":
+		return cuPost(client, base+"/act", []byte(strings.Join(rest, " ")), stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "divebar cu: unknown subcommand %q\n", sub)
+		return 2
+	}
+}
+
+func cuAct(client *http.Client, base string, stdout, stderr io.Writer, req map[string]any) int {
+	body, _ := json.Marshal(req)
+	return cuPost(client, base+"/act", body, stdout, stderr)
+}
+
+func cuPost(client *http.Client, url string, body []byte, stdout, stderr io.Writer) int {
+	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
+	if err != nil {
+		fmt.Fprintf(stderr, "divebar cu: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	var m map[string]any
+	if json.Unmarshal(data, &m) == nil {
+		if ok, _ := m["ok"].(bool); ok || m["answer"] != nil {
+			fmt.Fprintln(stdout, strings.TrimSpace(string(data)))
+			return 0
+		}
+	}
+	fmt.Fprintln(stdout, strings.TrimSpace(string(data)))
+	if resp.StatusCode >= 400 {
+		return 1
+	}
+	return 1
+}
+
+func httpGet(client *http.Client, url string) ([]byte, error) {
+	resp, err := client.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}

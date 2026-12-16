@@ -79,6 +79,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return preflightCommand(home, args, stdout, stderr)
 	case "topology", "topo":
 		return topologyCommand(home, args, stdout, stderr)
+	case "cu":
+		return cuCommand(home, args, stdout, stderr)
 	case "screencontroller":
 		listen := "127.0.0.1:8790"
 		for i := 0; i < len(args); i++ {
@@ -115,6 +117,7 @@ func printHelp(w io.Writer) {
   divebar providers       show detected providers, keys and CLIs
   divebar preflight       quick async startup sus: SSH hosts + CLI inference smoke + model coverage
   divebar topology        show window/display/quadrant/lane mapping + picking policy
+  divebar cu obs|click|type|press|draw|...  agent-in-the-loop computer use via Skydive tools
   divebar screencontroller run the loopback screen-capture service (127.0.0.1:8790)
   divebar remote list     probe SSH machines for screens, mics, GPUs/local models
   divebar remote listen <host> [secs]
