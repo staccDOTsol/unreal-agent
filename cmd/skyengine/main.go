@@ -1752,8 +1752,22 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 					answer = fmt.Sprintf("Clicked %s at %d,%d.", target, x, y)
 					wantAgent = false
 					appendLog(dcPath, "click_resolver: "+target)
+				} else if appName, x, y, ok := resolveAppTarget(target, picW, picH); ok {
+					if x > 0 && y > 0 {
+						_ = exec.Command("open", "-a", appName).Run()
+						time.Sleep(350 * time.Millisecond)
+						tools = []namedCmd{{Name: "tool_click", Command: map[string]any{"type": "computer.click", "x": x, "y": y, "button": "left"}}}
+						answer = fmt.Sprintf("Clicked %s at %d,%d.", appName, x, y)
+						appendLog(dcPath, "click_resolver_app: "+appName)
+					} else {
+						if err := exec.Command("open", "-a", appName).Run(); err == nil {
+							answer = "Opened " + appName + "."
+							appendLog(dcPath, "click_resolver_open: "+appName)
+						}
+					}
+					wantAgent = false
 				} else {
-					// maybe an app name: try launching/focusing it
+					// last resort: try launching/focusing it literally
 					if out, err := exec.Command("open", "-a", target).CombinedOutput(); err == nil {
 						_ = out
 						answer = "Opened " + target + "."
@@ -2137,9 +2151,10 @@ func micLoop() {
 			continue
 		}
 		rms := wavRMS([]byte(wav))
-		if rms < 320 {
+		if rms < 520 {
 			continue
 		}
+		time.Sleep(250 * time.Millisecond)
 		text := strings.TrimSpace(whisperWav(wav))
 		words := len(strings.Fields(text))
 		if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
@@ -2150,7 +2165,7 @@ func micLoop() {
 			logf(`{"stt_dropped":%q,"rms":%d,"why":"short_quiet"}`, text, rms)
 			continue
 		}
-		if rms < 450 && words < 4 {
+		if rms < 750 && words < 4 {
 			logf(`{"stt_dropped":%q,"rms":%d,"why":"noise"}`, text, rms)
 			continue
 		}
@@ -2179,4 +2194,116 @@ func latestFrameNTPms() int64 {
 		return srMs + (diff*1000)/90000
 	}
 	return time.Now().UnixMilli() + 2208988800000
+}
+
+func levenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur := make([]int, len(rb)+1)
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			m := prev[j] + 1
+			if cur[j-1]+1 < m {
+				m = cur[j-1] + 1
+			}
+			if prev[j-1]+cost < m {
+				m = prev[j-1] + cost
+			}
+			cur[j] = m
+		}
+		prev = cur
+	}
+	return prev[len(rb)]
+}
+
+// resolveAppTarget fuzzy-matches an STT phrase (e.g. "cloud desktop apps code
+// low code") to an installed app and, if a matching on-screen window exists,
+// returns its center in picture coordinates.
+func resolveAppTarget(target string, picW, picH int) (string, int, int, bool) {
+	words := strings.Fields(strings.ToLower(target))
+	if len(words) == 0 {
+		return "", 0, 0, false
+	}
+	dirs := []string{"/Applications", "/System/Applications", "/Users/stacc/Applications"}
+	var apps []string
+	for _, d := range dirs {
+		if entries, err := os.ReadDir(d); err == nil {
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".app") {
+					apps = append(apps, strings.TrimSuffix(e.Name(), ".app"))
+				}
+			}
+		}
+	}
+	bestName := ""
+	bestDist := 99
+	tl := strings.ToLower(target)
+	for _, app := range apps {
+		al := strings.ToLower(app)
+		if strings.Contains(tl, al) && len(al) >= 3 {
+			bestName = app
+			break
+		}
+		for _, w := range words {
+			if len(w) < 3 {
+				continue
+			}
+			d := levenshtein(w, al)
+			if d <= 2 && d < bestDist {
+				bestDist = d
+				bestName = app
+			}
+		}
+	}
+	if bestName == "" {
+		return "", 0, 0, false
+	}
+	// look for a window of that app to click
+	bin := "/Users/stacc/.unreal-agent/bin/skywindows"
+	if data, err := exec.Command(bin).Output(); err == nil {
+		var parsed struct {
+			Windows []struct {
+				App string  `json:"app"`
+				X   float64 `json:"x"`
+				Y   float64 `json:"y"`
+				W   float64 `json:"w"`
+				H   float64 `json:"h"`
+			} `json:"windows"`
+			Screens []struct {
+				W    float64 `json:"w"`
+				H    float64 `json:"h"`
+				Main bool    `json:"main"`
+			} `json:"screens"`
+		}
+		if json.Unmarshal(data, &parsed) == nil {
+			screenW, screenH := 1728.0, 1117.0
+			for _, s := range parsed.Screens {
+				if s.Main {
+					screenW, screenH = s.W, s.H
+				}
+			}
+			for _, w := range parsed.Windows {
+				if strings.EqualFold(w.App, bestName) {
+					x := int((w.X + w.W/2) * float64(picW) / screenW)
+					y := int((w.Y + w.H/2) * float64(picH) / screenH)
+					return bestName, x, y, true
+				}
+			}
+		}
+	}
+	return bestName, 0, 0, true
 }
