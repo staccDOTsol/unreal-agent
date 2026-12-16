@@ -1241,7 +1241,7 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		sent++
 		time.Sleep(20 * time.Millisecond)
 	}
-	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 450*time.Millisecond)
+	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 900*time.Millisecond)
 	logf(`{"tts_sent":%d,"text":%q}`, sent, text)
 }
 
@@ -2000,8 +2000,14 @@ func micLoop() {
 	for {
 		time.Sleep(350 * time.Millisecond)
 		micMu.Lock()
-		if micBusy || time.Now().Before(micCooldown) || time.Now().Before(ttsUntil) {
+		if time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) {
+			// drop our own TTS/echo tail
 			micPackets = nil
+			micMu.Unlock()
+			continue
+		}
+		if micBusy {
+			// keep buffering user speech during a turn; handled when idle
 			micMu.Unlock()
 			continue
 		}
@@ -2012,8 +2018,8 @@ func micLoop() {
 		pkts := append([][]byte(nil), micPackets...)
 		gen := audioGen
 		dc := currentDC
+		micPackets = nil
 		micMu.Unlock()
-		// cap window to ~4 seconds
 		if len(pkts) > 220 {
 			pkts = pkts[len(pkts)-220:]
 		}
@@ -2023,11 +2029,21 @@ func micLoop() {
 			continue
 		}
 		rms := wavRMS([]byte(wav))
-		if rms < 180 {
+		if rms < 320 {
 			continue
 		}
 		text := strings.TrimSpace(whisperWav(wav))
+		words := len(strings.Fields(text))
 		if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
+			continue
+		}
+		// ambient / TTS-residue filter: quiet short fragments are noise
+		if words < 2 && rms < 650 {
+			logf(`{"stt_dropped":%q,"rms":%d,"why":"short_quiet"}`, text, rms)
+			continue
+		}
+		if rms < 450 && words < 4 {
+			logf(`{"stt_dropped":%q,"rms":%d,"why":"noise"}`, text, rms)
 			continue
 		}
 		micMu.Lock()
@@ -2036,8 +2052,7 @@ func micLoop() {
 			continue
 		}
 		micBusy = true
-		micPackets = nil
-		micCooldown = time.Now().Add(2 * time.Second)
+		micCooldown = time.Now().Add(400 * time.Millisecond)
 		micMu.Unlock()
 		logf(`{"stt":%q,"rms":%d}`, text, rms)
 		micBusy = false
