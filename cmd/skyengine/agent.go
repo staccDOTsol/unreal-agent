@@ -194,6 +194,8 @@ Reply with ONE JSON object only, no prose. Available tools:
 {"tool":"draw","shape":"box|circle|heart|line|triangle","color":"red|green|blue|yellow|cyan|magenta|white|#rrggbb"}
 {"tool":"drawtext","text":"<short text>"}
 {"tool":"erase"} {"tool":"clear"} {"tool":"inspect"} {"tool":"sleep","ms":300}
+{"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
+{"tool":"label","x":<int>,"y":<int>,"text":"<short>"} {"tool":"fill","color":"red"}
 {"tool":"done","answer":"<short final reply to the user>"}
 Coordinates are picture pixels from the OCR list. Prefer clicking the center of a matching OCR item. One action per step.`, picW, picH)
 	history := []string{}
@@ -337,6 +339,40 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		color := parseColor(strings.ToLower(str("color")), str("color"))
 		return map[string]any{"type": "computer.ink", "tool": "pen", "color": color, "size": 7, "points": shapePoints(shape)},
 			"Drew a " + shape + "."
+	case "scroll":
+		dy := num("dy", 0)
+		dx := num("dx", 0)
+		if dy == 0 && dx == 0 {
+			dy = 120
+		}
+		cmd := map[string]any{"type": "computer.scroll", "dy": dy, "dx": dx}
+		if x, ok := act["x"].(float64); ok {
+			cmd["x"] = int(x)
+		}
+		if y, ok := act["y"].(float64); ok {
+			cmd["y"] = int(y)
+		}
+		return cmd, fmt.Sprintf("Scrolled dy=%d dx=%d.", dy, dx)
+	case "drag":
+		x1, y1 := clampInt(num("x1", picW/4), 2, picW-3), clampInt(num("y1", picH/3), 2, picH-3)
+		x2, y2 := clampInt(num("x2", picW/2), 2, picW-3), clampInt(num("y2", picH/2), 2, picH-3)
+		button := strings.ToLower(str("button"))
+		if button != "right" && button != "middle" {
+			button = "left"
+		}
+		return map[string]any{"type": "computer.drag", "from": []int{x1, y1}, "to": []int{x2, y2}, "button": button},
+			fmt.Sprintf("Dragged %d,%d to %d,%d.", x1, y1, x2, y2)
+	case "label":
+		x, y := clampInt(num("x", picW/2), 2, picW-3), clampInt(num("y", picH/2), 2, picH-3)
+		txt := str("text")
+		if txt == "" {
+			return nil, ""
+		}
+		return map[string]any{"type": "computer.label", "at": []int{x, y}, "text": txt, "style": map[string]any{"color": "#00e5ff", "width": 6}},
+			"Labeled it."
+	case "fill":
+		return map[string]any{"type": "computer.fill", "from": []int{60, 60}, "to": []int{picW - 60, picH - 60}, "style": map[string]any{"fill": parseColor(strings.ToLower(str("color")), str("color"))}, "drawing_id": "agentfill"},
+			"Filled."
 	case "drawtext":
 		txt := str("text")
 		if txt == "" {

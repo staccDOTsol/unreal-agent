@@ -121,6 +121,36 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 			ms, _ = strconv.Atoi(rest[0])
 		}
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": "sleep", "tool": "sleep", "ms": ms})
+	case "scroll":
+		dy, dx := 120, 0
+		if len(rest) > 0 {
+			dy, _ = strconv.Atoi(rest[0])
+		}
+		if len(rest) > 1 {
+			dx, _ = strconv.Atoi(rest[1])
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "scroll", "tool": "scroll", "dy": dy, "dx": dx})
+	case "drag":
+		if len(rest) < 4 {
+			fmt.Fprintln(stderr, "usage: divebar cu drag x1 y1 x2 y2 [left|right|middle]")
+			return 2
+		}
+		n := func(s string) int { v, _ := strconv.Atoi(s); return v }
+		button := "left"
+		if len(rest) > 4 {
+			button = rest[4]
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "drag", "tool": "drag", "x1": n(rest[0]), "y1": n(rest[1]), "x2": n(rest[2]), "y2": n(rest[3]), "button": button})
+	case "label":
+		if len(rest) < 3 {
+			fmt.Fprintln(stderr, "usage: divebar cu label x y text")
+			return 2
+		}
+		x, _ := strconv.Atoi(rest[0])
+		y, _ := strconv.Atoi(rest[1])
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "label", "tool": "label", "x": x, "y": y, "text": strings.Join(rest[2:], " ")})
+	case "fill":
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "fill", "tool": "fill", "color": strings.Join(rest, " ")})
 	case "act":
 		var req map[string]any
 		if json.Unmarshal([]byte(strings.Join(rest, " ")), &req) != nil {
