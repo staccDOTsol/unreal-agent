@@ -50,8 +50,12 @@ func pictureSize() (int, int) {
 
 func observeScreen() screenObs {
 	obs := screenObs{}
-	ctxCmd := exec.Command("screencapture", "-x", "-t", "png", "/tmp/sky_cu.png")
-	_ = ctxCmd.Run()
+	if os.Geteuid() == 0 {
+		// faster + TCC-consistent: capture as the logged-in user
+		_ = exec.Command("su", "stacc", "-c", "screencapture -x -t png /tmp/sky_cu.png").Run()
+	} else {
+		_ = exec.Command("screencapture", "-x", "-t", "png", "/tmp/sky_cu.png").Run()
+	}
 	ocrBin := os.Getenv("SKY_OCR")
 	if ocrBin == "" {
 		home, _ := os.UserHomeDir()
