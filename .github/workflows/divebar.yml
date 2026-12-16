@@ -85,8 +85,10 @@ jobs:
 
   darwin:
     if: github.repository == 'staccDOTsol/unreal-agent'
-    runs-on: macos-15
-    timeout-minutes: 30
+    # macos-15 (arm64) sits queued for tens of minutes; macos-15-intel allocates
+    # in seconds and can cross-build both slices (clang -arch arm64 works there).
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
