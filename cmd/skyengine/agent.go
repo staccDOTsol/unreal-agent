@@ -89,6 +89,47 @@ func llmChatAt(base, model string, body []byte, timeout time.Duration) (string, 
 	return strings.TrimSpace(out.Choices[0].Message.Content), nil
 }
 
+// agentLLM is used for computer-use planning: gateway (deepseek) first for
+// reliable JSON/tool decisions, local 9B as fallback.
+func agentLLM(system, user string) (string, error) {
+	model := skyCfg.Model
+	if strings.TrimSpace(model) == "" {
+		model = "deepseek-flash"
+	}
+	payload := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "system", "content": system},
+			{"role": "user", "content": user},
+		},
+		"temperature": 0.1,
+		"max_tokens":  300,
+	}
+	body, _ := json.Marshal(payload)
+	if reply, err := llmChatAt("http://"+skyCfg.Listen+"/v1", model, body, 14*time.Second); err == nil && strings.TrimSpace(reply) != "" {
+		return reply, nil
+	}
+	localModel := os.Getenv("SKY_AGENT_MODEL")
+	if localModel == "" {
+		localModel = "staccs-qwen35-9b-ablit-qwencoin"
+	}
+	lb, _ := json.Marshal(map[string]any{"model": localModel, "messages": []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}}, "temperature": 0.1, "max_tokens": 200})
+	return llmChatAt("http://127.0.0.1:8088/v1", localModel, lb, 6*time.Second)
+}
+
+func looksLikeThoughts(s string) bool {
+	if len([]rune(s)) > 260 {
+		return true
+	}
+	low := strings.ToLower(s)
+	for _, bad := range []string{"thinking process", "<think", "</think", "the user wants", "the user is asking", "the user asked", "i need to", "we need to", "let me ", "first, i", "step 1:", "dsml", "<｜", "```json"} {
+		if strings.Contains(low, bad) {
+			return true
+		}
+	}
+	return false
+}
+
 func llmChat(system, user string) (string, error) {
 	model := skyCfg.Model
 	if strings.TrimSpace(model) == "" {
@@ -248,7 +289,7 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 			fmt.Fprintf(&sb, "Actions so far:\n%s\n", strings.Join(history, "\n"))
 			fmt.Fprintf(&sb, "Do NOT repeat an action already listed. If the goal is achieved — or for any normal question — reply {\"tool\":\"done\",\"answer\":\"<short final reply>\"}.\n")
 		}
-		reply, err := llmChat(system, sb.String())
+		reply, err := agentLLM(system, sb.String())
 		if err != nil {
 			history = append(history, "model error: "+err.Error())
 			break
@@ -257,7 +298,7 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 		if act == nil {
 			// model answered in prose instead of a tool call: treat as final answer
 			cleaned := cleanAnswer(reply)
-			if cleaned != "" && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "<｜") {
+			if cleaned != "" && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "<｜") && !looksLikeThoughts(cleaned) {
 				answers = append(answers, cleaned)
 				history = append(history, "final answer (prose)")
 			} else {
@@ -294,7 +335,7 @@ Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHER
 		}
 	}
 	joined := cleanAnswer(strings.Join(answers, " "))
-	if joined == "" || strings.Contains(joined, "DSML") || strings.Contains(joined, "<｜") {
+	if joined == "" || strings.Contains(joined, "DSML") || strings.Contains(joined, "<｜") || looksLikeThoughts(joined) {
 		return "", strings.Join(history, " ; ")
 	}
 	return joined, strings.Join(history, " ; ")
