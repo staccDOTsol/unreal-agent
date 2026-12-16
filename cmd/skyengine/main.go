@@ -61,6 +61,7 @@ type cmdResult struct {
 
 var resultCh = make(chan cmdResult, 256)
 
+var ttsUntil time.Time
 var frameMu sync.Mutex
 var knownFrameTS int64
 var knownFrameAt time.Time
@@ -1240,6 +1241,7 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		sent++
 		time.Sleep(20 * time.Millisecond)
 	}
+	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 450*time.Millisecond)
 	logf(`{"tts_sent":%d,"text":%q}`, sent, text)
 }
 
@@ -1392,7 +1394,7 @@ func askDivebar(prompt string) string {
 		logf(`{"divebar_command_decode_error":%q}`, fmt.Sprint(err))
 		return fallbackAnswer(trimmed)
 	}
-	deadline := time.Now().Add(110 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(400 * time.Millisecond)
 		r, err := client.Get("http://127.0.0.1:8494/api/command/" + cmd.ID)
@@ -1616,7 +1618,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	micBusy = true
 	micPackets = nil
-	micCooldown = time.Now().Add(3 * time.Second)
+	micCooldown = time.Now().Add(600 * time.Millisecond)
 	micMu.Unlock()
 	suiteMu.Lock()
 	extras := suiteQueue
@@ -1651,13 +1653,17 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		appendLog(dcPath, "tools: "+string(tj))
 	}
 	if answer == "" && !wantAgent {
-		// Coordinate through Cairn (facts/intents/hints, pi workers) when available.
-		if os.Getenv("SKY_COORD") != "off" {
-			if ca, pid, facts, ok := askCairn(prompt, 18*time.Second); ok {
-				answer = ca
-				fj, _ := json.Marshal(map[string]any{"coord": "cairn", "project": pid, "facts": len(facts)})
-				appendLog(dcPath, "coord: "+string(fj))
-			}
+		// near-realtime voice path: local 9B (fast) -> gateway -> Cairn -> divebar
+		if ca, err := llmChat("You are divebar, a concise voice assistant. Reply in one short sentence.", prompt); err == nil && strings.TrimSpace(ca) != "" {
+			answer = strings.TrimSpace(ca)
+			appendLog(dcPath, "fast_answer")
+		}
+	}
+	if answer == "" && !wantAgent && os.Getenv("SKY_COORD") != "off" {
+		if ca, pid, facts, ok := askCairn(prompt, 6*time.Second); ok {
+			answer = ca
+			fj, _ := json.Marshal(map[string]any{"coord": "cairn", "project": pid, "facts": len(facts)})
+			appendLog(dcPath, "coord: "+string(fj))
 		}
 	}
 	if answer == "" && !wantAgent {
@@ -1832,9 +1838,8 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		playTTS(answer, audioTrack)
 	}
 	micMu.Lock()
-	// don't let our own speaker playback feed back through the mic as a new prompt
 	micPackets = nil
-	micCooldown = time.Now().Add(6 * time.Second)
+	micCooldown = time.Now().Add(900 * time.Millisecond)
 	micMu.Unlock()
 }
 
@@ -1980,7 +1985,7 @@ func whisperWav(wav string) string {
 	if err := os.WriteFile(wavPath, []byte(wav), 0o600); err != nil {
 		return ""
 	}
-	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np")
+	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np", "-t", "8")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
@@ -1993,9 +1998,9 @@ func whisperWav(wav string) string {
 
 func micLoop() {
 	for {
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(350 * time.Millisecond)
 		micMu.Lock()
-		if micBusy || time.Now().Before(micCooldown) {
+		if micBusy || time.Now().Before(micCooldown) || time.Now().Before(ttsUntil) {
 			micPackets = nil
 			micMu.Unlock()
 			continue
