@@ -20,8 +20,11 @@ esac
 
 tag="${DIVEBAR_TAG:-}"
 if [ -z "$tag" ]; then
-  tag="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=30" |
-    grep -o '"tag_name": *"divebar-[^"]*"' | head -n 1 | sed 's/.*"\(divebar-[^"]*\)"/\1/')"
+  tag="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=100" |
+    grep -o -E '"(tag_name|created_at)": *"[^"]*"' |
+    sed 's/"tag_name": *"//; s/"created_at": *"//; s/"$//' |
+    awk '/^divebar-/ {t=$0; next} {if (t != "") {print $0 "\t" t; t=""}}' |
+    sort -r | head -n 1 | cut -f2)"
 fi
 if [ -z "$tag" ]; then
   echo "divebar: no divebar release found on $REPO yet" >&2

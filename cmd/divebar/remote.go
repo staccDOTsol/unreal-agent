@@ -458,7 +458,7 @@ func remoteDeployCommand(home string, cfg settings.Settings, args []string, stdo
 			fmt.Fprintf(stdout, "%-8s FAIL    start: %v %s\n", host, err, health)
 		}
 		// RemoteInk receiver + overlay: where the engine mirrors computer.ink strokes.
-		inkStart := "pkill -f 'divebar remoteink' >/dev/null 2>&1 || true; nohup ~/.local/bin/divebar remoteink --listen 127.0.0.1:8791 > ~/.unreal-agent/logs/remoteink.log 2>&1 < /dev/null & sleep 0.8; curl -s -m 2 http://127.0.0.1:8791/health || true"
+		inkStart := "pkill -f 'divebar remoteink' >/dev/null 2>&1 || true; nohup ~/.local/bin/divebar remoteink --listen 127.0.0.1:8791 > ~/.unreal-agent/logs/remoteink.log 2>&1 < /dev/null & for i in 1 2 3 4 5 6; do sleep 0.5; out=$(curl -s -m 2 http://127.0.0.1:8791/health 2>/dev/null) && [ -n \"$out\" ] && { echo \"$out\"; break; }; done"
 		inkCtx, inkCancel := context.WithTimeout(context.Background(), 12*time.Second)
 		inkCmd := exec.CommandContext(inkCtx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", host, inkStart)
 		inkOut, inkErr := inkCmd.CombinedOutput()
