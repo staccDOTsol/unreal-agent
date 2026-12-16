@@ -5,7 +5,7 @@
 > Think it. Say it. It clicks, types, draws, speaks, and reports back. No browser tabs, no copy-paste, no "I can't see your screen."
 
 ```sh
-curl -fsSL https://github.com/staccDOTsol/unreal-agent/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/staccDOTsol/unreal-agent/main/packaging/divebar/install.sh | sh
 # or straight from source:
 go build -o ~/.local/bin/divebar ./cmd/divebar
 divebar go      # gateway + lanes up
