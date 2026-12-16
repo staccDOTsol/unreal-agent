@@ -1973,7 +1973,7 @@ func decodeOggToWav(ogg []byte) (string, error) {
 	if err := os.WriteFile(oggPath, ogg, 0o600); err != nil {
 		return "", err
 	}
-	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "apad=pad_dur=0.4", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath)
+	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "highpass=f=120,lowpass=f=4500,afftdn=nf=-25,dynaudnorm=f=150:g=15,apad=pad_dur=0.4", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		os.RemoveAll(dir)
 		return "", fmt.Errorf("ffmpeg: %v %s", err, strings.TrimSpace(string(out)))
