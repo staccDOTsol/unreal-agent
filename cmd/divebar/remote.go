@@ -423,6 +423,7 @@ func remoteDeployCommand(home string, cfg settings.Settings, args []string, stdo
 		listen = "127.0.0.1:8790"
 	}
 	okCount := 0
+	inkCount := 0
 	for _, host := range hosts {
 		device := remotes.Probe(context.Background(), remotes.Candidate{Name: host, Target: host})
 		if !device.Online {
@@ -464,7 +465,7 @@ func remoteDeployCommand(home string, cfg settings.Settings, args []string, stdo
 		inkCancel()
 		inkHealth := strings.TrimSpace(string(inkOut))
 		if inkErr == nil && strings.Contains(inkHealth, `"ok":true`) {
-			okCount++
+			inkCount++
 			fmt.Fprintf(stdout, "%-8s OK      remoteink 127.0.0.1:8791 (%s)\n", host, inkHealth)
 		} else {
 			fmt.Fprintf(stdout, "%-8s WARN    remoteink start: %v %s\n", host, inkErr, inkHealth)
@@ -489,7 +490,7 @@ func remoteDeployCommand(home string, cfg settings.Settings, args []string, stdo
 		fmt.Fprintf(stderr, "divebar: save config: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "deployed %d/%d screencontrollers\n", okCount, len(hosts))
+	fmt.Fprintf(stdout, "deployed %d/%d screencontrollers, %d/%d remoteink overlays\n", okCount, len(hosts), inkCount, len(hosts))
 	if okCount == 0 {
 		return 1
 	}
