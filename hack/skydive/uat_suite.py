@@ -19,8 +19,6 @@ FRESH = [
     ("u_task_dis", {"type": "computer.task.dismiss", "task_id": 1}),
     ("u_task_fin", {"type": "computer.task.finish", "task_id": 1}),
     ("u_cc", {"type": "computer.confirm.cancel"}),
-    ("u_sleep", {"type": "computer.sleep", "ms": 50}),
-    ("u_wait", {"type": "computer.wait", "timestamp": 1.0}),
     ("u_canvas", {"type": "computer.canvas.list"}),
     ("u_inspect", {"type": "computer.inspect"}),
 ]
@@ -32,6 +30,8 @@ STALE = [
     ("s_ink_style", {"type": "computer.ink", "tool": "pen", "color": "#ff3355", "size": 7.5,
                      "points": ["60,60", "200,60"]}),
     ("s_rect", {"type": "computer.rect", "from": [100, 100], "to": [200, 160], "drawing_id": "R1"}),
+    ("u_sleep", {"type": "computer.sleep", "ms": 50}),
+    ("u_wait", {"type": "computer.wait", "timestamp": 1.0}),
 ]
 NEG = [
     ("n_rect_bare", {"type": "computer.rect"}, "invalid_command"),
