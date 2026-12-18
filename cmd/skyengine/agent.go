@@ -443,6 +443,22 @@ func looksLikeRefusal(s string) bool {
 	return false
 }
 
+// normalizeOpenURL validates/expands user/model URLs for the open tool.
+func normalizeOpenURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" || strings.ContainsAny(u, " \t\n") {
+		return ""
+	}
+	low := strings.ToLower(u)
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		return u
+	}
+	if strings.Contains(low, ".") && !strings.Contains(low, " ") {
+		return "https://" + u
+	}
+	return ""
+}
+
 func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
 	return runComputerUseLane(voiceLaneID(), goal, sendScan, maxSteps)
 }
@@ -462,11 +478,12 @@ func runComputerUseLane(lane, goal string, sendScan func(name string, cmd any, s
 	system := fmt.Sprintf(`You are the single computer-use agent for the %q lane on this Mac, with one persistent conversation context. You are self-aware: SELF-STATE in each observation describes your own voice/model pipeline, lanes, lane views and peers, so use it when asked about your own setup. You drive everything yourself: inspect the visible space, read windows, open/switch apps, click, type and scroll to gather real context before answering. Never ask the user what is on screen or which apps they mean — go look, click around and gather it. You can also read the other Mac's lane-wise views in the observation, and use the read tool to inspect a specific app/window on this Mac or the other Mac.
 Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> tokens. Never output anything except the JSON object. Available tools:
 {"tool":"read","target":"<app or window name, e.g. Terminal, OpenCode, Brave Browser>"}
+{"tool":"open","app":"<app name>","url":"<optional http(s) URL to open in that app/new tab>"}
 {"tool":"open","app":"<app name to bring to the foreground on this Mac, e.g. Terminal>"}
 {"tool":"click","x":<int>,"y":<int>,"button":"left|right|middle","count":1}
 {"tool":"type","text":"<literal text to type into the focused element>"}
 {"tool":"press","key":"<single character or return|tab|space|escape>"}
-{"tool":"hotkey","name":"<symbolic hotkey name, e.g. spotlight>"}
+{"tool":"hotkey","name":"<system symbolic hotkey only: spotlight, mission_control, show_desktop, screenshot; NOT cmd+t/cmd+l — use open with url for tabs>"}
 {"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
 {"tool":"move","x":<int>,"y":<int>,"relative":<optional true for signed offsets>}
 {"tool":"sleep","ms":300}
@@ -588,6 +605,33 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 				app, _ = act["target"].(string)
 			}
 			app = strings.TrimSpace(app)
+			rawURL, _ := act["url"].(string)
+			if strings.TrimSpace(rawURL) == "" && (strings.HasPrefix(strings.ToLower(app), "http://") || strings.HasPrefix(strings.ToLower(app), "https://")) {
+				rawURL, app = app, ""
+			}
+			if u := normalizeOpenURL(rawURL); u != "" {
+				openName := app
+				if openName != "" {
+					if resolved, _, _, ok := resolveAppTarget(openName, 0, 0); ok {
+						openName = resolved
+					}
+				}
+				var out []byte
+				var oerr error
+				if openName != "" {
+					out, oerr = exec.Command("open", "-a", openName, u).CombinedOutput()
+				} else {
+					out, oerr = exec.Command("open", u).CombinedOutput()
+				}
+				if oerr != nil {
+					history = append(history, fmt.Sprintf("step %d: open %s in %q failed: %s", step+1, u, openName, truncRunes(strings.TrimSpace(string(out)), 100)))
+				} else {
+					history = append(history, fmt.Sprintf("step %d: opened %s%s on this Mac", step+1, u, map[bool]string{true: " in " + openName, false: ""}[openName != ""]))
+					time.Sleep(900 * time.Millisecond)
+				}
+				lastTool = tool
+				continue
+			}
 			if app == "" {
 				history = append(history, fmt.Sprintf("step %d: open missing app name", step+1))
 				continue

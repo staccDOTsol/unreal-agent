@@ -402,3 +402,19 @@ func TestChooseSTT(t *testing.T) {
 		t.Fatalf("tab/time disambiguation failed: %q %q", tx, src)
 	}
 }
+
+func TestNormalizeOpenURL(t *testing.T) {
+	cases := map[string]string{
+		"https://x.com":         "https://x.com",
+		"x.com":                 "https://x.com",
+		"http://localhost:3000": "http://localhost:3000",
+		"":                      "",
+		"not a url":             "",
+		"tab":                   "",
+	}
+	for in, want := range cases {
+		if got := normalizeOpenURL(in); got != want {
+			t.Errorf("normalizeOpenURL(%q)=%q want %q", in, got, want)
+		}
+	}
+}
