@@ -877,8 +877,8 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 					inTTS := ttsBusy || time.Now().Before(ttsUntil)
 					if inTTS {
 						ttsEchoPackets = append(ttsEchoPackets, cp)
-						if len(ttsEchoPackets) > 250 {
-							ttsEchoPackets = ttsEchoPackets[len(ttsEchoPackets)-250:]
+						if len(ttsEchoPackets) > 1200 {
+							ttsEchoPackets = ttsEchoPackets[len(ttsEchoPackets)-1200:]
 						}
 					}
 					if !inTTS || bargeInEnabled.Load() {
@@ -1593,6 +1593,17 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		logf(`{"tts_play_error":%q}`, playErr.Error())
 	}
 	ttsUntil = time.Now().Add(250 * time.Millisecond)
+	// AEC debug capture: latest TTS echo heard by the mic + reference WAV.
+	micMu.Lock()
+	eb := append([][]byte(nil), ttsEchoPackets...)
+	micMu.Unlock()
+	if len(eb) >= 20 {
+		_ = os.WriteFile("/tmp/sky_aec_mic.ogg", buildOggOpus(eb), 0o644)
+		if d, e := os.ReadFile(playPath); e == nil {
+			_ = os.WriteFile("/tmp/sky_aec_ref.wav", d, 0o644)
+		}
+		logf(`{"aec_capture":true,"pkts":%d}`, len(eb))
+	}
 	logf(`{"tts_sent":%d,"text":%q,"play_ms":%d}`, sent, text, time.Since(t0).Milliseconds())
 }
 
