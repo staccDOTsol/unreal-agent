@@ -324,6 +324,18 @@ func looksLikeToolJunk(s string) bool {
 	return false
 }
 
+// looksLikeRefusal catches answers where the chat model wrongly claims it
+// cannot control the computer/apps; such replies must never be spoken.
+func looksLikeRefusal(s string) bool {
+	low := strings.ToLower(s)
+	for _, bad := range []string{"can't open", "can’t open", "cannot open", "can't launch", "can’t launch", "cannot launch", "can't close", "can’t close", "cannot close", "can't control", "can’t control", "cannot control", "can't directly", "can’t directly", "cannot directly", "don't have the ability", "do not have the ability", "not able to", "can't see your screen", "can’t see your screen"} {
+		if strings.Contains(low, bad) {
+			return true
+		}
+	}
+	return false
+}
+
 func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
 	if maxSteps <= 0 {
 		maxSteps = 3

@@ -1938,7 +1938,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				}
 			}
 		}
-		openRE := regexp.MustCompile(`^(?:open|launch|start|focus|bring up|pull up)\s+(?:up\s+)?(?:the\s+)?(.+)$`)
+		openRE := regexp.MustCompile(`^(?:open|launch|start|focus|bring up|pull up|put on|turn on)\s+(?:up\s+)?(?:the\s+)?(.+)$`)
 		if m := openRE.FindStringSubmatch(low); len(m) == 2 {
 			target := cleanAppTarget(m[1])
 			if target != "" && len(strings.Fields(target)) <= 4 {
@@ -1980,7 +1980,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			}
 		}
 		low = strings.TrimSpace(strings.TrimPrefix(low, "the "))
-		hasVerb := regexp.MustCompile(`\b(close|quit|exit|kill|shut|stop|open|launch|start|focus|click|tap|press|type|draw)\b`).MatchString(low)
+		hasVerb := regexp.MustCompile(`\b(close|quit|exit|kill|shut|stop|open|launch|start|focus|click|tap|press|type|draw|put on|turn on)\b`).MatchString(low)
 		if requestHint && !hasVerb && low != "" {
 			low = cleanAppTarget(low)
 			if low != "" && len(strings.Fields(low)) <= 4 {
@@ -2047,7 +2047,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		// Agentic computer-use loop only for imperative / screen-directed
 		// requests. Plain questions (maths, fun facts, trivia) are answered
 		// directly by the model so they always get a real reply fast.
-		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|switch to|minimize|maximize|select|focus|literally|do it|go ahead|use the tool|computer use|anything|anywhere|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
+		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|put on|turn on|switch to|minimize|maximize|select|focus|literally|do it|go ahead|use the tool|computer use|anything|anywhere|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
 		wantAgent = actionRE.MatchString(lowPrompt)
 		if strings.HasPrefix(lowPrompt, "/agent ") {
 			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
@@ -2061,13 +2061,17 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	if answer == "" && !wantAgent {
 		// near-realtime voice path: local 9B (fast) -> gateway -> Cairn -> divebar
-		if ca, err := llmChat("You are divebar, a concise voice assistant. Reply in ONE short spoken sentence (max 14 words). No markdown, no code, no JSON, no tool calls, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
+		if ca, err := llmChat("You are divebar, a concise voice assistant with full control of this Mac (you can open and close apps, click, type, and use the computer). Never claim you cannot open, close, or control apps. Reply in ONE short spoken sentence (max 14 words). No markdown, no code, no JSON, no tool calls, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
 			ca = cleanAnswer(ca)
-			if ca != "" && !looksLikeToolJunk(ca) && len([]rune(ca)) <= 420 && !strings.Contains(ca, "DSML") && !strings.Contains(ca, "<｜") {
+			if ca != "" && !looksLikeToolJunk(ca) && !looksLikeRefusal(ca) && len([]rune(ca)) <= 420 && !strings.Contains(ca, "DSML") && !strings.Contains(ca, "<｜") {
 				answer = shortenSpoken(ca, 150)
 				appendLog(dcPath, "fast_answer")
 			} else {
 				appendLog(dcPath, "fast_answer_rejected: "+truncRunes(ca, 120))
+				if looksLikeRefusal(ca) && dc != nil && os.Getenv("SKY_AGENT_OFF") != "1" {
+					wantAgent = true
+					agentPrompt = prompt
+				}
 			}
 		}
 	}
@@ -3105,7 +3109,7 @@ func resolveAppTarget(target string, picW, picH int) (string, int, int, bool) {
 	// common STT confusions for app names ("close Claude" -> "closed cloud")
 	aliases := map[string]string{
 		"closed": "claude", "cloud": "claude", "claud": "claude", "clawed": "claude", "clot": "claude",
-		"clause": "claude", "claw": "claude", "clod": "claude", "code to": "claude", "code two": "claude", "code 2": "claude", "code the": "claude",
+		"clause": "claude", "claw": "claude", "clawd": "claude", "clod": "claude", "clode": "claude", "code to": "claude", "code two": "claude", "code 2": "claude", "code the": "claude",
 		"chat gpt": "chatgpt", "chatgbt": "chatgpt", "chad gpt": "chatgpt",
 		"code x": "codex", "kodex": "codex",
 		"vs code": "visual studio code", "vscode": "visual studio code",
