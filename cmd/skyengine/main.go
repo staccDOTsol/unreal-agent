@@ -1940,14 +1940,8 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		openRE := regexp.MustCompile(`^(?:open|launch|start|focus|bring up|pull up)\s+(?:up\s+)?(?:the\s+)?(.+)$`)
 		if m := openRE.FindStringSubmatch(low); len(m) == 2 {
-			target := strings.TrimSpace(m[1])
-			for _, junk := range []string{"app ", "application "} {
-				target = strings.TrimSpace(strings.TrimPrefix(target, junk))
-			}
-			for _, junk := range []string{" app", " application"} {
-				target = strings.TrimSpace(strings.TrimSuffix(target, junk))
-			}
-			if target != "" && len(strings.Fields(target)) <= 3 {
+			target := cleanAppTarget(m[1])
+			if target != "" && len(strings.Fields(target)) <= 4 {
 				if appName, _, _, ok := resolveAppTarget(target, 0, 0); ok {
 					if err := exec.Command("open", "-a", appName).Run(); err == nil {
 						answer = "Opened " + appName + "."
@@ -1988,11 +1982,8 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		low = strings.TrimSpace(strings.TrimPrefix(low, "the "))
 		hasVerb := regexp.MustCompile(`\b(close|quit|exit|kill|shut|stop|open|launch|start|focus|click|tap|press|type|draw)\b`).MatchString(low)
 		if requestHint && !hasVerb && low != "" {
-			for _, junk := range []string{"desktop app", "desktop application", "app", "application"} {
-				low = strings.TrimSpace(strings.TrimSuffix(low, " "+junk))
-			}
-			low = strings.TrimSpace(strings.TrimPrefix(low, "app "))
-			if low != "" && len(strings.Fields(low)) <= 3 {
+			low = cleanAppTarget(low)
+			if low != "" && len(strings.Fields(low)) <= 4 {
 				if appName, _, _, ok := resolveAppTarget(low, 0, 0); ok {
 					if err := exec.Command("open", "-a", appName).Run(); err == nil {
 						answer = "Opened " + appName + "."
@@ -2031,14 +2022,8 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		closeRE := regexp.MustCompile(`^(?:close|quit|exit|kill|shut down|shut|stop)\s+(?:down\s+)?(?:the\s+)?(.+)$`)
 		if m := closeRE.FindStringSubmatch(low); len(m) == 2 {
-			target := strings.TrimSpace(m[1])
-			for _, junk := range []string{"app ", "application "} {
-				target = strings.TrimSpace(strings.TrimPrefix(target, junk))
-			}
-			for _, junk := range []string{" app", " application"} {
-				target = strings.TrimSpace(strings.TrimSuffix(target, junk))
-			}
-			if target != "" && len(strings.Fields(target)) <= 3 {
+			target := cleanAppTarget(m[1])
+			if target != "" && len(strings.Fields(target)) <= 4 {
 				if appName, _, _, ok := resolveAppTarget(target, 0, 0); ok {
 					if appName != "Skydive" && appName != "skyengine" {
 						err := exec.Command("osascript", "-e", fmt.Sprintf(`tell application %q to quit`, appName)).Run()
@@ -2161,7 +2146,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 	}
 	if answer == "" && !wantAgent {
-		answer = askDivebar(prompt)
+		answer = shortenSpoken(cleanAnswer(askDivebar(prompt)), 240)
 	}
 	if !wantAgent {
 		appendLog(dcPath, "answer: "+answer)
@@ -2301,7 +2286,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
 		if wantAgent {
-			ans, summary := runComputerUse(agentPrompt, sendScan, 3)
+			ans, summary := runComputerUse(agentPrompt, sendScan, 4)
 			appendLog(dcPath, "agent: "+summary)
 			if strings.TrimSpace(ans) == "" {
 				// fallback to deterministic tool router if the model failed
@@ -2312,10 +2297,10 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				if fbAnswer != "" {
 					ans = fbAnswer
 				} else {
-					ans = askDivebar(prompt)
+					ans = "Sorry, I couldn't finish that."
 				}
 			}
-			answer = strings.TrimSpace(ans)
+			answer = shortenSpoken(cleanAnswer(ans), 240)
 			appendLog(dcPath, "answer: "+answer)
 			launchTTS()
 		} else {
@@ -3074,6 +3059,28 @@ func levenshtein(a, b string) int {
 		prev = cur
 	}
 	return prev[len(rb)]
+}
+
+// cleanAppTarget strips request filler words around an app name
+// ("please open my claude code up" -> "claude code").
+func cleanAppTarget(t string) string {
+	t = strings.ToLower(strings.TrimSpace(t))
+	for changed := true; changed; {
+		changed = false
+		for _, pre := range []string{"the ", "my ", "our ", "app ", "application "} {
+			if strings.HasPrefix(t, pre) {
+				t = strings.TrimSpace(strings.TrimPrefix(t, pre))
+				changed = true
+			}
+		}
+		for _, suf := range []string{" up", " open", " again", " please", " for me", " app", " application", " now"} {
+			if strings.HasSuffix(t, suf) {
+				t = strings.TrimSpace(strings.TrimSuffix(t, suf))
+				changed = true
+			}
+		}
+	}
+	return strings.TrimSpace(t)
 }
 
 // resolveAppTarget fuzzy-matches an STT phrase (e.g. "cloud desktop apps code

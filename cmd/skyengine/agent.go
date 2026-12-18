@@ -277,6 +277,11 @@ func shortenSpoken(s string, maxRunes int) string {
 
 func cleanAnswer(s string) string {
 	s = dsmlRE.ReplaceAllString(s, " ")
+	for _, tok := range []string{"**", "__", "`", "#"} {
+		s = strings.ReplaceAll(s, tok, "")
+	}
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
 	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
 	return s
 }
@@ -323,7 +328,7 @@ func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bo
 	if maxSteps <= 0 {
 		maxSteps = 3
 	}
-	deadline := time.Now().Add(16 * time.Second)
+	deadline := time.Now().Add(28 * time.Second)
 	picW, picH := pictureSize()
 	system := fmt.Sprintf(`You are a computer-use agent driving a Mac through tool calls on a %dx%d picture coordinate space.
 Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> tokens. Never output anything except the JSON object. Available tools:
