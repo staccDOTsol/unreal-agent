@@ -268,6 +268,21 @@ func looksLikeAction(prompt string) bool {
 // runComputerUse drives an observe -> decide -> act loop until the model says
 // done (or maxSteps). It executes actions through sendScan and returns a
 // concise answer for TTS/ink rendering plus a log summary.
+// looksLikeToolJunk catches raw pseudo-tool-call/code/JSON text that a chat
+// model may emit instead of a speakable answer (e.g. "computer = {...}").
+func looksLikeToolJunk(s string) bool {
+	low := strings.ToLower(s)
+	for _, bad := range []string{`"action"`, `"actions"`, `"tool"`, `"keys"`, "computer.", "computer =", "computer.actions", "press_key", "type_text", "get_screen", "mouse_click", "key_press", "```", "dsml", "<｜"} {
+		if strings.Contains(low, bad) {
+			return true
+		}
+	}
+	if strings.ContainsAny(s, "{}") {
+		return true
+	}
+	return false
+}
+
 func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
 	if maxSteps <= 0 {
 		maxSteps = 3
@@ -338,7 +353,7 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 		if act == nil {
 			// model answered in prose instead of a tool call: treat as final answer
 			cleaned := cleanAnswer(reply)
-			if cleaned != "" && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "<｜") && !looksLikeThoughts(cleaned) {
+			if cleaned != "" && !looksLikeToolJunk(cleaned) && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "<｜") && !looksLikeThoughts(cleaned) {
 				finalAnswers = append(finalAnswers, cleaned)
 				history = append(history, "final answer (prose)")
 			} else {
@@ -377,7 +392,7 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 		}
 	}
 	joined := cleanAnswer(strings.Join(finalAnswers, " "))
-	if joined == "" || strings.Contains(joined, "DSML") || strings.Contains(joined, "<｜") || looksLikeThoughts(joined) {
+	if joined == "" || looksLikeToolJunk(joined) || len([]rune(joined)) > 420 || strings.Contains(joined, "DSML") || strings.Contains(joined, "<｜") || looksLikeThoughts(joined) {
 		return "", strings.Join(history, " ; ")
 	}
 	return joined, strings.Join(history, " ; ")

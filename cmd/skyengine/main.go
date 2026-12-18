@@ -1840,9 +1840,17 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				}
 			}
 		}
+		low = strings.ReplaceAll(low, ",", " ")
+		low = strings.Join(strings.Fields(low), " ")
 		low = strings.TrimRight(low, ".!? ")
-		for _, suf := range []string{" please", " for me", " now"} {
-			low = strings.TrimSuffix(low, suf)
+		for changed := true; changed; {
+			changed = false
+			for _, suf := range []string{" please", " for me", " now"} {
+				if strings.HasSuffix(low, suf) {
+					low = strings.TrimSpace(strings.TrimSuffix(low, suf))
+					changed = true
+				}
+			}
 		}
 		openRE := regexp.MustCompile(`^(?:open|launch|start|focus|bring up|pull up)\s+(?:up\s+)?(?:the\s+)?(.+)$`)
 		if m := openRE.FindStringSubmatch(low); len(m) == 2 {
@@ -1863,6 +1871,51 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			}
 		}
 	}
+	// Verbless STT fallback: "the Claude desktop app for me, please" (the
+	// speaker's "open" clipped or dropped) -> open the named app when the
+	// phrase clearly requests an action.
+	if answer == "" && dc != nil {
+		low := strings.ToLower(strings.TrimSpace(prompt))
+		requestHint := strings.Contains(low, "please") || strings.Contains(low, "for me") || strings.HasSuffix(strings.TrimSpace(low), " now")
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
+		for changed := true; changed; {
+			changed = false
+			for _, f := range fillers {
+				if strings.HasPrefix(low, f) {
+					low = strings.TrimSpace(strings.TrimPrefix(low, f))
+					changed = true
+				}
+			}
+		}
+		low = strings.ReplaceAll(low, ",", " ")
+		low = strings.Join(strings.Fields(low), " ")
+		low = strings.TrimRight(low, ".!? ")
+		for changed := true; changed; {
+			changed = false
+			for _, suf := range []string{" please", " for me", " now"} {
+				if strings.HasSuffix(low, suf) {
+					low = strings.TrimSpace(strings.TrimSuffix(low, suf))
+					changed = true
+				}
+			}
+		}
+		low = strings.TrimSpace(strings.TrimPrefix(low, "the "))
+		hasVerb := regexp.MustCompile(`\b(close|quit|exit|kill|shut|stop|open|launch|start|focus|click|tap|press|type|draw)\b`).MatchString(low)
+		if requestHint && !hasVerb && low != "" {
+			for _, junk := range []string{"desktop app", "desktop application", "app", "application"} {
+				low = strings.TrimSpace(strings.TrimSuffix(low, " "+junk))
+			}
+			low = strings.TrimSpace(strings.TrimPrefix(low, "app "))
+			if low != "" && len(strings.Fields(low)) <= 3 {
+				if appName, _, _, ok := resolveAppTarget(low, 0, 0); ok {
+					if err := exec.Command("open", "-a", appName).Run(); err == nil {
+						answer = "Opened " + appName + "."
+						appendLog(dcPath, "open_resolver_verbless: "+appName)
+					}
+				}
+			}
+		}
+	}
 	// Deterministic "close/quit <app>": resolve against installed/running apps
 	// and quit gracefully (AppleScript, killall fallback). STT may mishear
 	// "Claude" as "closed"; the app-name fuzzy matcher handles that.
@@ -1878,9 +1931,17 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				}
 			}
 		}
+		low = strings.ReplaceAll(low, ",", " ")
+		low = strings.Join(strings.Fields(low), " ")
 		low = strings.TrimRight(low, ".!? ")
-		for _, suf := range []string{" please", " for me", " now"} {
-			low = strings.TrimSuffix(low, suf)
+		for changed := true; changed; {
+			changed = false
+			for _, suf := range []string{" please", " for me", " now"} {
+				if strings.HasSuffix(low, suf) {
+					low = strings.TrimSpace(strings.TrimSuffix(low, suf))
+					changed = true
+				}
+			}
 		}
 		closeRE := regexp.MustCompile(`^(?:close|quit|exit|kill|shut down|shut|stop)\s+(?:down\s+)?(?:the\s+)?(.+)$`)
 		if m := closeRE.FindStringSubmatch(low); len(m) == 2 {
@@ -1929,11 +1990,13 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	if answer == "" && !wantAgent {
 		// near-realtime voice path: local 9B (fast) -> gateway -> Cairn -> divebar
-		if ca, err := llmChat("You are divebar, a concise voice assistant with full control of this Mac. You can open and close apps, click, type, press keys, draw ink on screen, and run the computer-use loop whenever asked. Never claim you cannot control desktop apps or the computer. Answer naturally in 1-3 short sentences, no markdown, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
+		if ca, err := llmChat("You are divebar, a concise voice assistant. Answer naturally in 1-3 short sentences, no markdown, no code, no JSON, no tool calls, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
 			ca = cleanAnswer(ca)
-			if ca != "" && !strings.Contains(ca, "DSML") && !strings.Contains(ca, "<｜") {
+			if ca != "" && !looksLikeToolJunk(ca) && len([]rune(ca)) <= 420 && !strings.Contains(ca, "DSML") && !strings.Contains(ca, "<｜") {
 				answer = ca
 				appendLog(dcPath, "fast_answer")
+			} else {
+				appendLog(dcPath, "fast_answer_rejected: "+truncRunes(ca, 120))
 			}
 		}
 	}
@@ -2577,8 +2640,8 @@ func micLoop() {
 					logf(`{"vad_idle":true,"rms":%d}`, rms)
 				}
 				micMu.Lock()
-				if !speechOn && len(micPackets) > 50 {
-					micPackets = micPackets[len(micPackets)-50:]
+				if !speechOn && len(micPackets) > 80 {
+					micPackets = micPackets[len(micPackets)-80:]
 				}
 				micMu.Unlock()
 				continue
@@ -2591,9 +2654,15 @@ func micLoop() {
 			speechOn = true
 			speechSilentTicks = 0
 			speechStartedAt = time.Now()
-			// Start from the whole measured window (covers speech onset that
-			// happened before this tick, plus harmless leading silence).
-			speechPackets = append([][]byte(nil), window...)
+			// Include a generous pre-roll (up to ~2.4s) because a new utterance
+			// can begin while micLoop is blocked in whisper for the previous
+			// segment; the 500ms detection window alone would clip its first
+			// words. Leading silence is harmless to whisper.
+			pre := len(micPackets)
+			if pre > 120 {
+				pre = 120
+			}
+			speechPackets = append([][]byte(nil), micPackets[len(micPackets)-pre:]...)
 			micMu.Unlock()
 			logf(`{"vad_start":true,"rms":%d}`, rms)
 			continue
@@ -2645,12 +2714,16 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	}
 	logf(`{"vad_end":true,"pkts":%d,"ms":%d,"deferred":%v}`, len(pkts), durMs, allowWaitDC)
 	ogg := buildOggOpus(pkts)
+	_ = os.WriteFile("/tmp/sky_last_utt.ogg", ogg, 0o666)
+	rawRms, _ := vadRMS(pkts)
 	wav, err := decodeOggToWav(ogg)
 	if err != nil {
 		logf(`{"mic_decode_error":%q,"pkts":%d}`, err.Error(), len(pkts))
 		return
 	}
+	_ = os.WriteFile("/tmp/sky_last_utt.wav", []byte(wav), 0o666)
 	rms := wavRMS([]byte(wav))
+	logf(`{"utt_debug":true,"pkts":%d,"dur_ms":%d,"raw_rms":%d,"proc_rms":%d}`, len(pkts), durMs, rawRms, rms)
 	t0 := time.Now()
 	text := strings.TrimSpace(whisperWav(wav))
 	sttMs := time.Since(t0).Milliseconds()
