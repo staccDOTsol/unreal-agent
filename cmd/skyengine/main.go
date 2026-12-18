@@ -3014,6 +3014,7 @@ func whisperServerWav(wav string) (string, bool) {
 	_ = mw.WriteField("response_format", "verbose_json")
 	_ = mw.WriteField("temperature", "0.0")
 	_ = mw.WriteField("language", "en")
+	_ = mw.WriteField("prompt", "Mac voice control. Words: x.com, Brave, tab, click, OpenCode, Terminal, Mac, screen, window, blocker, lane.")
 	_ = mw.Close()
 	req, err := http.NewRequest(http.MethodPost, base+"/inference", &body)
 	if err != nil {
