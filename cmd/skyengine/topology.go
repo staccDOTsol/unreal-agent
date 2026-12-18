@@ -229,13 +229,27 @@ func discoverTopology(home string) {
 		Nodes:   nodes,
 		Mirrors: mirrors,
 	}
-	topoMu.Lock()
+	topoMu.RLock()
 	prevMirrors := append([]string(nil), topoMirrors...)
 	prevUpdated := topoUpdated
-	topoMu.Unlock()
+	topoMu.RUnlock()
+	if len(prevMirrors) == 0 {
+		// Survive an engine restart: reuse the previous topology snapshot's
+		// mirrors if it is recent and this probe round missed a busy peer.
+		topoPath := filepath.Join(home, ".unreal-agent", "topology.json")
+		if data, rerr := os.ReadFile(topoPath); rerr == nil {
+			var old TopoSnapshot
+			if json.Unmarshal(data, &old) == nil && len(old.Mirrors) > 0 {
+				if st, serr := os.Stat(topoPath); serr == nil && time.Since(st.ModTime()) < 10*time.Minute {
+					prevMirrors = old.Mirrors
+					prevUpdated = st.ModTime()
+				}
+			}
+		}
+	}
 	// Sticky coordination: a single slow/timed-out probe under heavy peer load
 	// must not drop known peers for coordination.
-	if len(mirrors) == 0 && len(prevMirrors) > 0 && time.Since(prevUpdated) < 5*time.Minute {
+	if len(mirrors) == 0 && len(prevMirrors) > 0 && time.Since(prevUpdated) < 10*time.Minute {
 		mirrors = prevMirrors
 	}
 	topoMu.Lock()

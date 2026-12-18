@@ -1324,18 +1324,16 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 	t0 := time.Now()
 	playPath := "/tmp/sky_tts_mlx.wav"
 	backend := "mlx"
-	if data, err := mlxTTSWav(text); err == nil && len(data) > 500 {
-		if werr := os.WriteFile(playPath, data, 0o644); werr != nil {
-			logf(`{"tts_write_file_error":%q}`, werr.Error())
-		}
-	} else {
-		// fallback: macOS say (only if the MLX audio server is unavailable)
-		backend = "say"
-		playPath = "/tmp/sky_tts.aiff"
-		if serr := exec.Command("say", "-v", "Samantha", "-r", "195", "-o", playPath, text).Run(); serr != nil {
-			logf(`{"tts_say_error":%q}`, serr.Error())
-			return
-		}
+	data, terr := mlxTTSWav(text)
+	if terr != nil || len(data) < 500 {
+		// Never fall back to the macOS `say` voice; try peer again via the
+		// audioServerBases loop in mlxTTSWav, otherwise just log and stay quiet.
+		logf(`{"tts_unavailable":%q}`, fmt.Sprint(terr))
+		return
+	}
+	if werr := os.WriteFile(playPath, data, 0o644); werr != nil {
+		logf(`{"tts_write_file_error":%q}`, werr.Error())
+		return
 	}
 	if err := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", playPath, "-ar", "48000", "-ac", "2", "-c:a", "libopus", "-b:a", "32k", "-frame_duration", "20", "-f", "ogg", "/tmp/sky_tts.opus").Run(); err != nil {
 		logf(`{"tts_ffmpeg_error":%q}`, err.Error())
@@ -2540,34 +2538,52 @@ func audioServerBases() []string {
 	return out
 }
 
-func mlxSTTWav(wav string) (string, bool) {
+func mlxSTTWavAt(base string, wav string) (string, bool) {
 	client := &http.Client{Timeout: 4 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(base, "/")+"/stt", strings.NewReader(wav))
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Content-Type", "audio/wav")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	var out struct {
+		Text string  `json:"text"`
+		Ms   float64 `json:"ms"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return "", false
+	}
+	return strings.TrimSpace(out.Text), true
+}
+
+func mlxSTTWav(wav string) (string, bool) {
 	for _, base := range audioServerBases() {
-		req, err := http.NewRequest(http.MethodPost, base+"/stt", strings.NewReader(wav))
-		if err != nil {
-			continue
+		if text, ok := mlxSTTWavAt(base, wav); ok {
+			return text, true
 		}
-		req.Header.Set("Content-Type", "audio/wav")
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			continue
-		}
-		var out struct {
-			Text string  `json:"text"`
-			Ms   float64 `json:"ms"`
-		}
-		err = json.NewDecoder(resp.Body).Decode(&out)
-		resp.Body.Close()
-		if err != nil {
-			continue
-		}
-		return strings.TrimSpace(out.Text), true
 	}
 	return "", false
+}
+
+// mlxSTTWavPeer retries transcription on the discovered peer audio server
+// (e.g. Mac2 via SSH tunnel) when the local model returns an empty result.
+func mlxSTTWavPeer(wav string) (string, bool) {
+	fb := getAudioFallback()
+	if fb == "" {
+		return "", false
+	}
+	local := strings.TrimRight(envOr("SKY_AUDIO_SERVER", "http://127.0.0.1:8180"), "/")
+	if strings.TrimRight(fb, "/") == local {
+		return "", false
+	}
+	return mlxSTTWavAt(fb, wav)
 }
 
 // mlxTTSWav synthesizes speech via the local MLX TTS server (Soprano 80M).
@@ -3023,9 +3039,14 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	if mt, ok := mlxSTTWav(wav); ok {
 		text = strings.TrimSpace(mt)
 		if text == "" && rms >= 130 {
-			text = strings.TrimSpace(whisperCLIWav(wav))
-			if text != "" {
-				logf(`{"stt_fallback":"whisper","text":%q}`, text)
+			if pt, pok := mlxSTTWavPeer(wav); pok && strings.TrimSpace(pt) != "" {
+				text = strings.TrimSpace(pt)
+				logf(`{"stt_fallback":"peer","text":%q}`, text)
+			} else {
+				text = strings.TrimSpace(whisperCLIWav(wav))
+				if text != "" {
+					logf(`{"stt_fallback":"whisper","text":%q}`, text)
+				}
 			}
 		}
 	} else {
