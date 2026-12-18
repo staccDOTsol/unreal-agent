@@ -1865,7 +1865,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// Deterministic light smalltalk: short, instant, and prevents long
 	// "You're welcome! ..." replies that loop and block the mic.
 	if answer == "" && dc != nil {
-		low := strings.ToLower(strings.TrimSpace(prompt))
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please "}
 		for changed := true; changed; {
 			changed = false
@@ -1891,7 +1891,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// decoded from Skydive's video stream (no LLM round-trip, and works even
 	// when screencapture lacks TCC permission).
 	if answer == "" && dc != nil {
-		low := strings.ToLower(strings.TrimSpace(prompt))
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "just "}
 		for changed := true; changed; {
 			changed = false
@@ -1915,7 +1915,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// launch directly so voice commands like "just open textedit" are instant
 	// and never depend on STT/LLM wording.
 	if answer == "" && dc != nil {
-		low := strings.ToLower(strings.TrimSpace(prompt))
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
 		for changed := true; changed; {
 			changed = false
@@ -1955,7 +1955,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// speaker's "open" clipped or dropped) -> open the named app when the
 	// phrase clearly requests an action.
 	if answer == "" && dc != nil {
-		low := strings.ToLower(strings.TrimSpace(prompt))
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		requestHint := strings.Contains(low, "please") || strings.Contains(low, "for me") || strings.HasSuffix(strings.TrimSpace(low), " now")
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
 		for changed := true; changed; {
@@ -1997,7 +1997,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// and quit gracefully (AppleScript, killall fallback). STT may mishear
 	// "Claude" as "closed"; the app-name fuzzy matcher handles that.
 	if answer == "" && dc != nil {
-		low := strings.ToLower(strings.TrimSpace(prompt))
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
 		for changed := true; changed; {
 			changed = false
@@ -2078,7 +2078,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// Deterministic "click on <target>": resolve the target against visible OCR text
 	// and windows first (fast, accurate), instead of letting the model free-pick.
 	if answer == "" && dc != nil {
-		low := strings.ToLower(strings.TrimSpace(prompt))
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"please ", "hey skydive ", "hey skydive, ", "skydive ", "skydive, ", "hey divebar ", "divebar ", "can you ", "could you ", "i want you to ", "go and ", "just "}
 		for _, f := range fillers {
 			for strings.HasPrefix(low, f) {
@@ -3077,6 +3077,25 @@ func levenshtein(a, b string) int {
 		prev = cur
 	}
 	return prev[len(rb)]
+}
+
+// stripGreetingPrefix removes "hello dude, " / "hey skydive, " style lead-ins
+// before command parsing.
+func stripGreetingPrefix(low string) string {
+	for i := 0; i < 2; i++ {
+		re := regexp.MustCompile(`^(?:hey|hello|hi|yo|ok|okay|alright|so)\b`)
+		loc := re.FindStringIndex(low)
+		if loc == nil {
+			return low
+		}
+		rest := strings.TrimSpace(low[loc[1]:])
+		if idx := strings.Index(rest, ","); idx >= 0 && idx <= 24 {
+			low = strings.TrimSpace(rest[idx+1:])
+			continue
+		}
+		low = rest
+	}
+	return low
 }
 
 // cleanAppTarget strips request filler words around an app name
