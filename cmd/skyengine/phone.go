@@ -171,7 +171,9 @@ func phoneAnswer(text string) string {
 		}
 		// Bound phone turns and let a newer phone utterance supersede an
 		// older in-flight turn instead of running both interleaved on one lane.
-		ans, summary := runComputerUseLaneCtx("phone", prompt, send, 5, superseded)
+		// NOTE: assign to the outer ans (do not shadow with :=).
+		var summary string
+		ans, summary = runComputerUseLaneCtx("phone", prompt, send, 5, superseded)
 		if superseded() {
 			logf(`{"phone_answer_superseded":true,"prompt":%q,"ms":%d}`, prompt, time.Since(t0).Milliseconds())
 			return ""
@@ -180,6 +182,8 @@ func phoneAnswer(text string) string {
 		if strings.TrimSpace(ans) == "" {
 			if ca, err := llmChat("You are divebar, a concise voice assistant with full control of this Mac. Reply in ONE short spoken sentence (max 18 words).", prompt); err == nil {
 				ans = shortenSpoken(cleanAnswer(ca), 220)
+			} else {
+				logf(`{"phone_answer_fallback_error":%q}`, err.Error())
 			}
 		}
 	}
@@ -187,7 +191,7 @@ func phoneAnswer(text string) string {
 		ans = "Sorry, I couldn't finish that."
 	}
 	ans = shortenSpoken(cleanAnswer(ans), 220)
-	logf(`{"phone_answer":true,"prompt":%q,"answer":%q,"ms":%d,"superseded_prev":true}`, prompt, ans, time.Since(t0).Milliseconds())
+	logf(`{"phone_answer":true,"prompt":%q,"answer":%q,"ms":%d}`, prompt, ans, time.Since(t0).Milliseconds())
 	return ans
 }
 
