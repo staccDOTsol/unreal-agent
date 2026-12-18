@@ -568,9 +568,11 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		}
 		return cmd, fmt.Sprintf("Moved cursor to %d,%d.", x, y)
 	case "hotkey":
-		name := strings.ToLower(strings.TrimSpace(str("name")))
+		// cu subcommands carry the command name in "name" and the symbolic
+		// hotkey in "key"; generic act payloads may use either field.
+		name := strings.ToLower(strings.TrimSpace(str("key")))
 		if name == "" {
-			name = strings.ToLower(strings.TrimSpace(str("key")))
+			name = strings.ToLower(strings.TrimSpace(str("name")))
 		}
 		if _, ok := symbolicHotkeys[name]; !ok {
 			return nil, ""

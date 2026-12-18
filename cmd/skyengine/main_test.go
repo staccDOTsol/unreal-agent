@@ -200,6 +200,12 @@ func TestActionToCommandFullWireAlphabet(t *testing.T) {
 	if hk.(map[string]any)["type"] != "computer.hotkey" || hk.(map[string]any)["name"] != "spotlight" {
 		t.Fatalf("hotkey payload = %#v", hk)
 	}
+	// cu sends {"name":"hotkey","tool":"hotkey","key":"spotlight"}: the command
+	// name must not shadow the symbolic hotkey value.
+	cuHK, _ := actionToCommand("hotkey", map[string]any{"name": "hotkey", "tool": "hotkey", "key": "spotlight"}, 1024, 660)
+	if cuHK == nil || cuHK.(map[string]any)["name"] != "spotlight" {
+		t.Fatalf("cu hotkey payload = %#v", cuHK)
+	}
 	if cmd, _ := actionToCommand("polyline", map[string]any{"points": []any{"100,100"}}, 1024, 660); cmd != nil {
 		t.Fatalf("polyline with one point should be rejected: %#v", cmd)
 	}
