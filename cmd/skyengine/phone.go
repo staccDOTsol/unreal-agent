@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -144,11 +145,16 @@ func transcribePhoneWav(wav []byte) (string, string) {
 	return normalizeTranscript(text), src
 }
 
+var phoneTurnSeq atomic.Int64
+
 func phoneAnswer(text string) string {
+	t0 := time.Now()
 	prompt := normalizeTranscript(strings.TrimSpace(text))
 	if prompt == "" {
 		return ""
 	}
+	gen := phoneTurnSeq.Add(1)
+	superseded := func() bool { return phoneTurnSeq.Load() != gen }
 	markPhoneTurn(prompt)
 	var ans string
 	if a, ok := tryDeterministicOpen(prompt); ok {
@@ -163,7 +169,14 @@ func phoneAnswer(text string) string {
 		send := func(name string, cmd any, stale ...bool) {
 			_ = execCUCommand(name, cmd)
 		}
-		ans, _ = runComputerUseLane("phone", prompt, send, 6)
+		// Bound phone turns and let a newer phone utterance supersede an
+		// older in-flight turn instead of running both interleaved on one lane.
+		ans, summary := runComputerUseLaneCtx("phone", prompt, send, 5, superseded)
+		if superseded() {
+			logf(`{"phone_answer_superseded":true,"prompt":%q,"ms":%d}`, prompt, time.Since(t0).Milliseconds())
+			return ""
+		}
+		_ = summary
 		if strings.TrimSpace(ans) == "" {
 			if ca, err := llmChat("You are divebar, a concise voice assistant with full control of this Mac. Reply in ONE short spoken sentence (max 18 words).", prompt); err == nil {
 				ans = shortenSpoken(cleanAnswer(ca), 220)
@@ -174,7 +187,7 @@ func phoneAnswer(text string) string {
 		ans = "Sorry, I couldn't finish that."
 	}
 	ans = shortenSpoken(cleanAnswer(ans), 220)
-	logf(`{"phone_answer":true,"prompt":%q,"answer":%q}`, prompt, ans)
+	logf(`{"phone_answer":true,"prompt":%q,"answer":%q,"ms":%d,"superseded_prev":true}`, prompt, ans, time.Since(t0).Milliseconds())
 	return ans
 }
 

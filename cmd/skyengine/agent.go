@@ -464,6 +464,12 @@ func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bo
 }
 
 func runComputerUseLane(lane, goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
+	return runComputerUseLaneCtx(lane, goal, sendScan, maxSteps, nil)
+}
+
+// runComputerUseLaneCtx is runComputerUseLane with an optional cancellation
+// check (e.g. a newer phone utterance superseded this one).
+func runComputerUseLaneCtx(lane, goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int, shouldStop func() bool) (string, string) {
 	if maxSteps <= 0 {
 		maxSteps = 3
 	}
@@ -501,6 +507,10 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 	var finalAnswers []string
 	lastTool := ""
 	for step := 0; step < maxSteps; step++ {
+		if shouldStop != nil && shouldStop() {
+			history = append(history, "superseded")
+			return "", "superseded"
+		}
 		if time.Now().After(deadline) {
 			history = append(history, "time budget reached")
 			break
@@ -693,6 +703,9 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 				joined = ca
 			}
 		}
+	}
+	if shouldStop != nil && shouldStop() {
+		return "", "superseded"
 	}
 	if joined == "" || looksLikeToolJunk(joined) || len([]rune(joined)) > 420 || strings.Contains(joined, "DSML") || strings.Contains(joined, "｜") || looksLikeThoughts(joined) {
 		return "", strings.Join(history, " ; ")
