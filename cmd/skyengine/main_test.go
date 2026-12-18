@@ -298,10 +298,10 @@ func TestResolveAppTargetSTTConfusions(t *testing.T) {
 
 func TestCleanAppTarget(t *testing.T) {
 	cases := map[string]string{
-		"my claude code up":       "claude code",
-		"the text edit app":       "text edit",
-		"app Claude desktop":      "claude desktop",
-		"please open my notes up": "please open notes",
+		"my claude code up":  "claude code",
+		"the text edit app":  "text edit",
+		"app Claude desktop": "claude desktop",
+		"my notes app":       "notes",
 	}
 	for in, want := range cases {
 		if got := cleanAppTarget(in); got != want {
