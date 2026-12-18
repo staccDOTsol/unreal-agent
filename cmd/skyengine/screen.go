@@ -1,14 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"image"
+	"image/draw"
+	"image/png"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"time"
+
+	xdraw "golang.org/x/image/draw"
 )
 
 // H264 RTP depacketizer for the screen video stream Skydive sends us. The
@@ -250,6 +257,7 @@ func isScreenQuery(low string) bool {
 type peerScreen struct {
 	Alias string
 	Obs   screenObs
+	PNG   []byte
 	Err   string
 }
 
@@ -276,7 +284,7 @@ func observePeerScreens(home string) []peerScreen {
 			ps := peerScreen{Alias: n.Alias}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			args := append(sshBaseArgs(home), n.Alias, "curl -s -m 4 http://127.0.0.1:8599/obs")
+			args := append(sshBaseArgs(home), n.Alias, "curl -s -m 5 'http://127.0.0.1:8599/obs?png=1'")
 			cmd := exec.CommandContext(ctx, "ssh", args...)
 			cmd.Env = append(os.Environ(), "HOME="+home)
 			data, err := cmd.Output()
@@ -285,18 +293,91 @@ func observePeerScreens(home string) []peerScreen {
 				out[i] = ps
 				return
 			}
-			var obs screenObs
-			if json.Unmarshal(data, &obs) != nil {
+			var payload struct {
+				App       string    `json:"app"`
+				Items     []ocrItem `json:"items"`
+				PNGBase64 string    `json:"png_base64"`
+			}
+			if json.Unmarshal(data, &payload) != nil {
 				ps.Err = "bad obs json"
 				out[i] = ps
 				return
 			}
-			ps.Obs = obs
+			ps.Obs = screenObs{App: payload.App, Items: payload.Items}
+			if payload.PNGBase64 != "" {
+				if raw, derr := base64.StdEncoding.DecodeString(payload.PNGBase64); derr == nil {
+					ps.PNG = raw
+				}
+			}
 			out[i] = ps
 		}()
 	}
 	wg.Wait()
 	return out
+}
+
+// fuseScreenPNGs composes the local screen plus peer screens (each decoded
+// from its own Skydive video stream over SSH) into one horizontal canvas
+// /tmp/sky_fused.png, a single image of every Mac's physical display.
+func fuseScreenPNGs(local []byte, peers []peerScreen) ([]byte, error) {
+	type namedImg struct {
+		name string
+		im   image.Image
+	}
+	var list []namedImg
+	addImg := func(name string, raw []byte) {
+		if len(raw) == 0 {
+			return
+		}
+		if im, err := png.Decode(bytes.NewReader(raw)); err == nil && im.Bounds().Dy() > 0 && im.Bounds().Dx() > 0 {
+			list = append(list, namedImg{name, im})
+		}
+	}
+	addImg("this Mac", local)
+	for _, p := range peers {
+		if p.Err == "" {
+			addImg(p.Alias, p.PNG)
+		}
+	}
+	if len(list) == 0 {
+		return nil, os.ErrNotExist
+	}
+	const targetH = 720
+	const gap = 12
+	widths := make([]int, len(list))
+	totalW := 0
+	for i, it := range list {
+		b := it.im.Bounds()
+		w := b.Dx() * targetH / max(1, b.Dy())
+		if w < 1 {
+			w = 1
+		}
+		widths[i] = w
+		totalW += w
+	}
+	totalW += gap * (len(list) - 1)
+	canvas := image.NewRGBA(image.Rect(0, 0, totalW, targetH))
+	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(image.White), image.Point{}, draw.Src)
+	x := 0
+	for i, it := range list {
+		dst := image.Rect(x, 0, x+widths[i], targetH)
+		xdraw.CatmullRom.Scale(canvas, dst, it.im, it.im.Bounds(), xdraw.Over, nil)
+		x += widths[i] + gap
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, canvas); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+	_ = os.WriteFile("/tmp/sky_fused.png", data, 0o644)
+	return data, nil
+}
+
+func screenAppLabel(obs screenObs) string {
+	if strings.TrimSpace(obs.App) != "" {
+		return strings.TrimSpace(obs.App)
+	}
+	return "unknown app"
 }
 
 // briefObs returns a short "App: item1, item2, item3" summary for multi-screen

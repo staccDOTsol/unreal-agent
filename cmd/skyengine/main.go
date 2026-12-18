@@ -1035,6 +1035,9 @@ func waitDC(d time.Duration) *webrtc.DataChannel {
 func startAdmin() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/obs", handleObs)
+	mux.HandleFunc("/fused.png", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "/tmp/sky_fused.png")
+	})
 	mux.HandleFunc("/act", handleAct)
 	mux.HandleFunc("/agent", handleAgent)
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
@@ -1983,15 +1986,28 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			needPeers := strings.Contains(low, "both") || strings.Contains(low, "screens") || strings.Contains(low, "macs") || strings.Contains(low, "other")
 			if needPeers {
 				peers := observePeerScreens(skyHome)
-				parts := []string{"This Mac — " + briefObs(obs)}
+				localPNG, _ := os.ReadFile("/tmp/sky_cu.png")
+				if fused, ferr := fuseScreenPNGs(localPNG, peers); ferr == nil {
+					logf(`{"screen_fused":true,"bytes":%d,"peers":%d}`, len(fused), len(peers))
+				} else {
+					logf(`{"screen_fused_error":%q}`, fmt.Sprint(ferr))
+				}
+				var parts []string
+				if obs.App != "" || len(obs.Items) > 0 {
+					parts = append(parts, "this Mac shows "+screenAppLabel(obs))
+				}
 				for _, p := range peers {
 					if p.Err != "" {
-						parts = append(parts, p.Alias+" — unavailable")
-					} else {
-						parts = append(parts, p.Alias+" — "+briefObs(p.Obs))
+						parts = append(parts, p.Alias+" unavailable")
+					} else if p.Obs.App != "" || len(p.Obs.Items) > 0 {
+						parts = append(parts, p.Alias+" shows "+screenAppLabel(p.Obs))
 					}
 				}
-				answer = strings.Join(parts, ". ") + "."
+				if len(parts) == 0 {
+					answer = "I can't read either screen right now."
+				} else {
+					answer = "Fused " + fmt.Sprint(len(parts)) + " screens: " + strings.Join(parts, ", ") + "."
+				}
 			} else {
 				answer = summarizeObs(obs)
 			}
