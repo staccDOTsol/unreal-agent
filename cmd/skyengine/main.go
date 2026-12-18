@@ -1581,7 +1581,7 @@ func fallbackAnswer(prompt string) string {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Post("http://127.0.0.1:8484/v1/chat/completions", "application/json", bytes.NewReader(body))
 	if err != nil {
-		return "You said: " + prompt
+		return "Sorry, I didn't get that."
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -1594,7 +1594,7 @@ func fallbackAnswer(prompt string) string {
 	if json.NewDecoder(resp.Body).Decode(&out) == nil && len(out.Choices) > 0 && strings.TrimSpace(out.Choices[0].Message.Content) != "" {
 		return strings.TrimSpace(out.Choices[0].Message.Content)
 	}
-	return "You said: " + prompt
+	return "Sorry, I didn't get that."
 }
 
 func shapePoints(shape string) []string {
@@ -3031,7 +3031,7 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	}
 	fillerLow := strings.ToLower(strings.Trim(strings.TrimSpace(text), ".!?, "))
 	switch fillerLow {
-	case "mm-hmm", "mm hmm", "mhm", "mhmm", "uh-huh", "uh huh", "uhhuh", "hmm", "hm", "um", "umm", "uh", "uhh", "mm", "m", "huh", "ha", "ah", "oh", "you", "the", "a", "an", "and", "so", "to", "me", "my", "is", "it", "i", "we", "they", "he", "she", "this", "that":
+	case "mm-hmm", "mm hmm", "mhm", "mhmm", "uh-huh", "uh huh", "uhhuh", "hmm", "hm", "um", "umm", "uh", "uhh", "mm", "m", "huh", "ha", "ah", "ahh", "ahhh", "oh", "ooh", "ugh", "ughh", "eh", "ehh", "yo", "wow", "whoa", "you", "the", "a", "an", "and", "so", "to", "me", "my", "is", "it", "i", "we", "they", "he", "she", "this", "that":
 		logf(`{"stt_dropped":%q,"rms":%d,"why":"filler","pkts":%d}`, text, rms, len(pkts))
 		return
 	}
