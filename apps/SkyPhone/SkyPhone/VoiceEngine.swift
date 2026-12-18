@@ -36,7 +36,12 @@ final class VoiceEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
         try session.setActive(true)
         let input = engine.inputNode
+        #if targetEnvironment(simulator)
+        // Simulator VoiceProcessingIO deadlocks on audio session init; run
+        // plain I/O there. Physical iPhones enable hardware AEC below.
+        #else
         try? input.setVoiceProcessingEnabled(true)
+        #endif
         let fmt = input.outputFormat(forBus: 0)
         sampleRate = fmt.sampleRate > 0 ? fmt.sampleRate : 48000
         if tapInstalled { input.removeTap(onBus: 0) }

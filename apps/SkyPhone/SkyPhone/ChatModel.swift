@@ -45,11 +45,17 @@ final class ChatModel: ObservableObject {
     }
 
     func start() {
+        #if targetEnvironment(simulator)
+        // Simulator AVAudioSession init hangs main thread; keep UI usable for
+        // layout/health tests. Physical devices enable full duplex mic below.
+        status = "Simulator preview · checking Mac…"
+        #else
         do {
             try voice.start()
         } catch {
             status = "Mic error: \(error.localizedDescription)"
         }
+        #endif
         Task { await checkHealth() }
     }
 
