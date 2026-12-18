@@ -103,6 +103,27 @@ var ttsPlayMu sync.Mutex
 var playCmdMu sync.Mutex
 var currentPlayCmd *exec.Cmd
 var bargeInEnabled atomic.Bool
+var ttsVolumeMu sync.RWMutex
+var ttsVolume = 1.0
+
+func getTTSVolume() float64 {
+	ttsVolumeMu.RLock()
+	defer ttsVolumeMu.RUnlock()
+	return ttsVolume
+}
+
+func setTTSVolume(v float64) float64 {
+	if v < 0 {
+		v = 0
+	}
+	if v > 1.5 {
+		v = 1.5
+	}
+	ttsVolumeMu.Lock()
+	ttsVolume = v
+	ttsVolumeMu.Unlock()
+	return v
+}
 
 // bargeAllowed decides whether in-speech interruption is safe based on the
 // measured acoustic echo level during TTS playback (headphones/low coupling
@@ -1070,6 +1091,22 @@ func startAdmin() {
 		http.ServeFile(w, r, "/tmp/sky_fused.json")
 	})
 	mux.HandleFunc("/sim_mic", handleSimMic)
+	mux.HandleFunc("/tts_volume", func(w http.ResponseWriter, r *http.Request) {
+		v := 0.0
+		if q := r.URL.Query().Get("v"); q != "" {
+			fmt.Sscanf(q, "%f", &v)
+		} else if r.Method == http.MethodPost {
+			var req struct {
+				Volume float64 `json:"volume"`
+			}
+			if json.NewDecoder(r.Body).Decode(&req) == nil {
+				v = req.Volume
+			}
+		}
+		got := setTTSVolume(v)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "volume": got})
+	})
 	mux.HandleFunc("/window", func(w http.ResponseWriter, r *http.Request) {
 		name := r.URL.Query().Get("name")
 		win, obs, found := observeLocalWindow(name)
@@ -1481,15 +1518,16 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		}
 	}()
 	playDone := make(chan error, 1)
+	volStr := fmt.Sprintf("%.3f", getTTSVolume())
 	playCmdMu.Lock()
-	cmd := exec.Command("afplay", "-v", "1.0", playPath)
+	cmd := exec.Command("afplay", "-v", volStr, playPath)
 	currentPlayCmd = cmd
 	playCmdMu.Unlock()
 	go func() {
 		err := cmd.Run()
 		if err != nil {
 			// fall back to the logged-in user's audio session
-			err = exec.Command("su", "stacc", "-c", "afplay -v 1.0 "+playPath).Run()
+			err = exec.Command("su", "stacc", "-c", "afplay -v "+volStr+" "+playPath).Run()
 		}
 		playCmdMu.Lock()
 		if currentPlayCmd == cmd {
