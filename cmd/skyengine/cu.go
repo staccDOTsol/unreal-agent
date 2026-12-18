@@ -163,41 +163,27 @@ drain:
 		return nil, false
 	}
 
-	// Fast path: replay around the last accepted frame timestamp (+ small drift).
-	frameMu.Lock()
-	kts, kat := knownFrameTS, knownFrameAt
-	frameMu.Unlock()
-	if kts > 0 && time.Since(kat) < 5*time.Second {
-		elapsed := time.Since(kat).Milliseconds()
-		lo := kts - 4
-		hi := kts + elapsed + 12
-		if hi-lo > 60 {
-			lo = kts + elapsed - 20
-			hi = kts + elapsed + 40
+	// Send ONE update per attempt at a single calibrated timestamp and wait
+	// for its result before retrying. Multi-timestamp batches caused duplicate
+	// side effects (typing the same text 8-13 times) when several updates hit.
+	for attempt, off := range []int64{0, -16, 16, -33} {
+		frameMu.Lock()
+		kts, kat := knownFrameTS, knownFrameAt
+		frameMu.Unlock()
+		base := latestFrameNTPms()
+		if kts > 0 && time.Since(kat) < 5*time.Second {
+			base = kts + time.Since(kat).Milliseconds()
 		}
-		var vals []int64
-		for t := lo; t <= hi; t++ {
-			vals = append(vals, t)
-		}
-		send(vals)
-		if res, ok := waitResult(140 * time.Millisecond); ok {
+		tsv := base + off
+		send([]int64{tsv})
+		if res, ok := waitResult(320 * time.Millisecond); ok {
 			return res
 		}
-	}
-	// Standard path: 1ms scan across a fresh window, sending chunks and
-	// polling the result bus between chunks (low latency on first hit).
-	base := latestFrameNTPms()
-	for b := int64(-1000); b < 150; b += 100 {
-		var vals []int64
-		for k := 0; k < 100; k++ {
-			vals = append(vals, base+b+int64(k))
-		}
-		send(vals)
-		if res, ok := waitResult(55 * time.Millisecond); ok {
-			return res
+		if attempt < 3 {
+			time.Sleep(25 * time.Millisecond)
 		}
 	}
-	if res, ok := waitResult(150 * time.Millisecond); ok {
+	if res, ok := waitResult(120 * time.Millisecond); ok {
 		return res
 	}
 	return map[string]any{"ok": false, "name": name, "command_id_base": cidBase, "error": "no command result (stale frame / session closed)", "latency_ms": time.Since(sentAt).Milliseconds()}

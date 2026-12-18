@@ -1311,6 +1311,60 @@ func readVariantIndex() int {
 	return 130
 }
 
+// safeTTSWav is a defense-in-depth loudness/runaway guard on TTS WAV data:
+// rejects malformed, ultra-long (>10s), silent, or clipping output.
+func safeTTSWav(data []byte, text string) (bool, float64) {
+	if len(data) < 44 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
+		return false, 0
+	}
+	var sr, ch, bits int
+	var dataOff, dataSize int
+	for i := 12; i+8 <= len(data); {
+		id := string(data[i : i+4])
+		sz := int(binary.LittleEndian.Uint32(data[i+4 : i+8]))
+		if id == "fmt " && i+8+16 <= len(data) {
+			ch = int(binary.LittleEndian.Uint16(data[i+10 : i+12]))
+			sr = int(binary.LittleEndian.Uint32(data[i+12 : i+16]))
+			bits = int(binary.LittleEndian.Uint16(data[i+22 : i+24]))
+		}
+		if id == "data" {
+			dataOff = i + 8
+			dataSize = sz
+			if dataOff+dataSize > len(data) {
+				dataSize = len(data) - dataOff
+			}
+			break
+		}
+		i += 8 + sz + (sz & 1)
+	}
+	if sr <= 0 || ch <= 0 || bits != 16 || dataSize < 32 {
+		return false, 0
+	}
+	dur := float64(dataSize) / float64(sr*ch*2)
+	words := len(strings.Fields(text))
+	maxDur := 1.5 + float64(max(1, words))*0.75
+	if maxDur > 10.0 {
+		maxDur = 10.0
+	}
+	if dur <= 0.05 || dur > maxDur {
+		return false, dur
+	}
+	peak := 0
+	for i := dataOff; i+1 < dataOff+dataSize; i += 2 {
+		v := int(int16(binary.LittleEndian.Uint16(data[i : i+2])))
+		if v < 0 {
+			v = -v
+		}
+		if v > peak {
+			peak = v
+		}
+	}
+	if peak == 0 || peak > 26000 {
+		return false, dur
+	}
+	return true, dur
+}
+
 func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 	ttsPlayMu.Lock()
 	defer ttsPlayMu.Unlock()
@@ -1328,6 +1382,10 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		// Never fall back to the macOS `say` voice; try peer again via the
 		// audioServerBases loop in mlxTTSWav, otherwise just log and stay quiet.
 		logf(`{"tts_unavailable":%q}`, fmt.Sprint(terr))
+		return
+	}
+	if ok, dur := safeTTSWav(data, text); !ok {
+		logf(`{"tts_rejected":true,"dur":%.2f,"bytes":%d,"text":%q}`, dur, len(data), truncRunes(text, 80))
 		return
 	}
 	if werr := os.WriteFile(playPath, data, 0o644); werr != nil {
@@ -1359,10 +1417,10 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 	// produced sound on mac1, so play the same synthesized file locally.
 	playDone := make(chan error, 1)
 	go func() {
-		err := exec.Command("afplay", "-v", "1.5", playPath).Run()
+		err := exec.Command("afplay", "-v", "1.0", playPath).Run()
 		if err != nil {
 			// fall back to the logged-in user's audio session
-			err = exec.Command("su", "stacc", "-c", "afplay -v 1.5 "+playPath).Run()
+			err = exec.Command("su", "stacc", "-c", "afplay -v 1.0 "+playPath).Run()
 		}
 		playDone <- err
 	}()
@@ -2158,6 +2216,9 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	if answer == "" && !wantAgent {
 		answer = shortenSpoken(cleanAnswer(askDivebar(prompt)), 240)
 	}
+	if answer != "" {
+		answer = shortenSpoken(cleanAnswer(answer), 200)
+	}
 	if !wantAgent {
 		appendLog(dcPath, "answer: "+answer)
 	}
@@ -2246,57 +2307,46 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 					sideEffect = false
 				}
 			}
-			sendBatch := func(prefix string, lo, hi int64) {
-				updates := []map[string]any{}
-				for tsv := lo; tsv <= hi; tsv++ {
-					updates = append(updates, map[string]any{
-						"op": "ready", "command_id": fmt.Sprintf("%s_%d", prefix, tsv),
-						"input_video_capture_ntp_ms": tsv, "command": cmd,
-					})
-				}
+			// Send exactly ONE ready update per attempt (single timestamp) and wait
+			// for its result before retrying. Blasting a window of timestamped
+			// updates made the app execute the same type/hotkey/press command many
+			// times (e.g. "Terminal" 8-13x). Offsets probe nearby frame stamps.
+			offsets := []int64{0, -16, 16, -33}
+			if !sideEffect {
+				offsets = []int64{0, -16}
+			}
+			for attempt, off := range offsets {
+				seq++
+				prefix := fmt.Sprintf("%s_%d", name, seq)
+				center := estimate() + off
+				updates := []map[string]any{{
+					"op": "ready", "command_id": fmt.Sprintf("%s_%d", prefix, center),
+					"input_video_capture_ntp_ms": center, "command": cmd,
+				}}
 				ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
 				cb, _ := json.Marshal(ev)
 				_ = dc.SendText(string(cb))
-			}
-			// Send ONE timestamp window per attempt and wait briefly for our
-			// result before retrying. The old code blasted multiple batches in
-			// rapid succession on slow machines; each wave executed again so
-			// side-effect commands (type/hotkey/press) repeated many times.
-			seq++
-			prefix := fmt.Sprintf("%s_%d", name, seq)
-			waitOK := func(wait time.Duration) bool {
 				if !sideEffect {
-					time.Sleep(35 * time.Millisecond)
-					return true
+					time.Sleep(40 * time.Millisecond)
+					continue
 				}
-				deadline := time.Now().Add(wait)
-				for time.Now().Before(deadline) {
+				deadline := time.Now().Add(350 * time.Millisecond)
+				succeeded := false
+				for time.Now().Before(deadline) && !succeeded {
 					select {
 					case r := <-resultCh:
 						if strings.HasPrefix(r.ID, prefix+"_") && (r.Status == "succeeded" || r.Status == "interrupted") {
-							return true
+							succeeded = true
 						}
 					case <-time.After(8 * time.Millisecond):
 					}
 				}
-				return false
-			}
-			// Keep each event to <=119 updates: the app chokes/closes the data
-			// channel on giant timestamp-blast batches (~321 updates before).
-			center := estimate()
-			span := int64(35)
-			if !sideEffect {
-				span = 59
-			}
-			sendBatch(prefix, center-span, center+span)
-			okNow := waitOK(450 * time.Millisecond)
-			if !okNow && sideEffect {
-				time.Sleep(90 * time.Millisecond)
-				center = estimate()
-				seq++
-				prefix = fmt.Sprintf("%s_%d", name, seq)
-				sendBatch(prefix, center-59, center+59)
-				waitOK(450 * time.Millisecond)
+				if succeeded {
+					break
+				}
+				if attempt < len(offsets)-1 {
+					time.Sleep(25 * time.Millisecond)
+				}
 			}
 			appendLog(dcPath, "send draw "+name)
 		}
@@ -2316,7 +2366,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 					ans = "Sorry, I couldn't finish that."
 				}
 			}
-			answer = shortenSpoken(cleanAnswer(ans), 240)
+			answer = shortenSpoken(cleanAnswer(ans), 200)
 			appendLog(dcPath, "answer: "+answer)
 			launchTTS()
 		} else {
