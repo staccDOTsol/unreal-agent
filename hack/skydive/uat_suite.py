@@ -61,6 +61,32 @@ NEG = [
 # hangup ends the app's turn/session even when stale, so it must be the very
 # last command; it may close the session gracefully instead of returning a result.
 HANGUP = [("s_hangup", {"type": "computer.hangup"})]
+# Informational probe variants for schemas not yet pinned down. They are queued
+# as stale commands and reported under report["probes"] without affecting exit.
+PROBES = [
+    ("p_move_at", {"type": "computer.move", "at": [500, 300]}),
+    ("p_move_to", {"type": "computer.move", "to": [500, 300]}),
+    ("p_move_origin", {"type": "computer.move", "origin": [500, 300]}),
+    ("p_move_center", {"type": "computer.move", "center": [500, 300]}),
+    ("p_move_xy_speed", {"type": "computer.move", "x": 500, "y": 300, "speed": 800}),
+    ("p_move_xy_str", {"type": "computer.move", "x": "500", "y": "300"}),
+    ("p_move_xy_rel", {"type": "computer.move", "x": 500, "y": 300, "relative": True}),
+    ("p_move_rel_pt", {"type": "computer.move", "relative": [500, 300]}),
+    ("p_move_abs_pt", {"type": "computer.move", "absolute": [500, 300]}),
+    ("p_move_fromto", {"type": "computer.move", "from": [100, 100], "to": [500, 300]}),
+    ("p_move_points", {"type": "computer.move", "points": [[500, 300]]}),
+    ("p_poly_str_did", {"type": "computer.polyline", "points": ["100,100", "200,200"], "drawing_id": "PL1"}),
+    ("p_poly_arr_did", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "drawing_id": "PL1"}),
+    ("p_poly_arr_style", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "style": {"color": "#ff3b30", "width": 6}, "drawing_id": "PL1"}),
+    ("p_poly_flat", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "color": "#ff3b30", "width": 6, "drawing_id": "PL1"}),
+    ("p_poly_fromto", {"type": "computer.polyline", "from": [100, 100], "to": [200, 200], "drawing_id": "PL1"}),
+    ("p_canvas_id", {"type": "computer.canvas", "canvas_id": "c1"}),
+    ("p_canvas_title", {"type": "computer.canvas", "title": "Scratch"}),
+    ("p_canvas_origin_size", {"type": "computer.canvas", "canvas_id": "c1", "title": "Scratch", "origin": [100, 100], "size": [400, 300]}),
+    ("p_canvas_action", {"type": "computer.canvas", "action": "open", "canvas_id": "c1", "title": "Scratch", "origin": [100, 100]}),
+    ("p_canvas_points", {"type": "computer.canvas", "canvas_id": "c1", "points": [[100, 100], [400, 300]]}),
+    ("p_canvas_xy", {"type": "computer.canvas", "canvas_id": "c1", "title": "Scratch", "x": 100, "y": 100, "width": 400, "height": 300}),
+]
 
 
 def post(path, obj):
@@ -125,6 +151,7 @@ def main():
 
     cmds = ([{"name": n, "command": c, "stale": False} for n, c in FRESH] +
             [{"name": n, "command": c, "stale": True} for n, c in STALE] +
+            [{"name": n, "command": c, "stale": True} for n, c in PROBES] +
             [{"name": n, "command": c, "stale": n != "n_ink_bad"} for n, c, _ in NEG] +
             [{"name": n, "command": c, "stale": True} for n, c in HANGUP])
     post("/queue", {"answer": "Suite complete.", "commands": cmds})
@@ -164,6 +191,7 @@ def main():
         st_any = any(statuses(n)[0] or statuses(n)[1] for n, _ in FRESH)
         if st_any and all(statuses(n)[0] or statuses(n)[1] for n, _ in FRESH) and \
            all(statuses(n)[0] or statuses(n)[1] for n, _ in STALE) and \
+           all(statuses(n)[0] or statuses(n)[1] for n, _ in PROBES) and \
            all(statuses(n)[0] or statuses(n)[1] for n, _, _ in NEG):
             break
         if not st_any and time.time() - t > 5:
@@ -197,6 +225,13 @@ def main():
         invalid = any("invalid_command" in v for v in vals) or any("Invalid Skydive command" in e for e in er)
         good = (not invalid) and (any("stale_context" in v for v in vals) or (not vals and not er))
         record(name, good, {"statuses": vals[:3], "errors": [e[:140] for e in er[:2]]})
+    report["probes"] = []
+    for name, cmd in PROBES:
+        st, er = statuses(name)
+        vals = list(st.values())
+        probe = {"name": name, "statuses": vals[:3], "errors": [e[:140] for e in er[:2]]}
+        report["probes"].append(probe)
+        print("PROBE " + name + " :: " + str(probe)[:150])
 
     report["when"] = time.strftime("%Y-%m-%d %H:%M:%S")
     report["elapsed_s"] = round(time.time() - t0, 1)
