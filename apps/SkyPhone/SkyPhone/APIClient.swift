@@ -86,3 +86,49 @@ final class APIClient {
         return try await data(for: req)
     }
 }
+
+struct WorkflowStepItem: Codable, Identifiable {
+    let index: Int
+    let instruction: String
+    let status: String
+    let result: String?
+    var id: Int { index }
+}
+
+struct WorkflowItem: Codable, Identifiable {
+    let id: String
+    let title: String
+    let goal: String
+    let status: String
+    let current: Int
+    let steps: [WorkflowStepItem]
+    let nudges: [String]?
+    let error: String?
+}
+
+struct WorkflowListResponse: Decodable { let workflows: [WorkflowItem] }
+struct WorkflowResponse: Decodable { let workflow: WorkflowItem }
+
+extension APIClient {
+    func listWorkflows() async throws -> [WorkflowItem] {
+        let req = try makeRequest("/api/workflows")
+        let out = try await data(for: req)
+        return try JSONDecoder().decode(WorkflowListResponse.self, from: out).workflows
+    }
+
+    func createWorkflow(goal: String) async throws -> WorkflowItem {
+        let body = try JSONSerialization.data(withJSONObject: ["goal": goal])
+        let req = try makeRequest("/api/workflows", method: "POST", body: body, contentType: "application/json")
+        let out = try await data(for: req)
+        return try JSONDecoder().decode(WorkflowResponse.self, from: out).workflow
+    }
+
+    func controlWorkflow(id: String, action: String, text: String? = nil) async throws -> WorkflowItem {
+        var payload: [String: Any] = ["action": action]
+        if let text { payload["text"] = text }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = try makeRequest("/api/workflows/\(id)/control", method: "POST", body: body, contentType: "application/json")
+        let out = try await data(for: req)
+        return try JSONDecoder().decode(WorkflowResponse.self, from: out).workflow
+    }
+}

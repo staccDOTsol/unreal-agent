@@ -22,6 +22,9 @@ final class ChatModel: ObservableObject {
     @Published var baseURL: String
     @Published var token: String
     @Published var showSettings = false
+    @Published var showTasks = false
+    @Published var workflows: [WorkflowItem] = []
+    @Published var tasksError: String = ""
 
     let voice = VoiceEngine()
     private let api: APIClient
@@ -139,6 +142,35 @@ final class ChatModel: ObservableObject {
             } catch {
                 if !Task.isCancelled { self.status = "Error: \(error.localizedDescription)" }
             }
+        }
+    }
+
+    func refreshWorkflows() async {
+        do {
+            workflows = try await api.listWorkflows()
+            tasksError = ""
+        } catch {
+            tasksError = error.localizedDescription
+        }
+    }
+
+    func createWorkflow(goal: String) async {
+        let text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        do {
+            _ = try await api.createWorkflow(goal: text)
+            await refreshWorkflows()
+        } catch {
+            tasksError = error.localizedDescription
+        }
+    }
+
+    func controlWorkflow(_ id: String, action: String, text: String? = nil) async {
+        do {
+            _ = try await api.controlWorkflow(id: id, action: action, text: text)
+            await refreshWorkflows()
+        } catch {
+            tasksError = error.localizedDescription
         }
     }
 

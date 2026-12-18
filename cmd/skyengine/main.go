@@ -1364,6 +1364,7 @@ func main() {
 	go startAdmin()
 	go startPhoneServer()
 	go startVPIOListener()
+	go startWorkflowRunner()
 	go func() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)

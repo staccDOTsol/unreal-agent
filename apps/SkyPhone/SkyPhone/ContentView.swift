@@ -22,6 +22,11 @@ struct ContentView: View {
                 model.showSettings = false
             }
         }
+        .sheet(isPresented: $model.showTasks) {
+            TasksView()
+                .environmentObject(model)
+                .preferredColorScheme(.dark)
+        }
     }
 
     private var header: some View {
@@ -51,6 +56,14 @@ struct ContentView: View {
                         .foregroundStyle(.white)
                         .clipShape(Capsule())
                 }
+            }
+            Button {
+                model.showTasks = true
+            } label: {
+                Image(systemName: "checklist")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 34, height: 34)
             }
             Button {
                 model.showSettings = true

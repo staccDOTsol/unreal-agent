@@ -77,51 +77,12 @@ if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopEl
 }
 
 
-func coveredByOther(_ x: Double, _ y: Double, _ pid: pid_t) -> Bool {
-    for cw in cgStack {
-        if x >= cw.x && x <= cw.x + cw.w && y >= cw.y && y <= cw.y + cw.h {
-            return cw.pid != pid
-        }
-    }
-    return false
-}
-
-func rectMostlyVisible(_ r: CGRect, _ pid: pid_t) -> Bool {
-    let pts: [(Double, Double)] = [
-        (Double(r.midX), Double(r.midY)),
-        (Double(r.minX + r.width * 0.2), Double(r.minY + r.height * 0.2)),
-        (Double(r.minX + r.width * 0.8), Double(r.minY + r.height * 0.2)),
-        (Double(r.minX + r.width * 0.2), Double(r.minY + r.height * 0.8)),
-        (Double(r.minX + r.width * 0.8), Double(r.minY + r.height * 0.8)),
-    ]
-    for (x, y) in pts {
-        if !coveredByOther(x, y, pid) { return true }
-    }
-    return false
-}
-
 var appsOut: [[String: Any]] = []
 let appsLock = NSLock()
 let group = DispatchGroup()
 for pid in cgPids {
     group.enter()
     DispatchQueue.global(qos: .userInitiated).async {
-    // Skip apps whose windows are entirely covered by higher-z windows.
-    var appRects: [CGRect] = []
-    for cw in cgStack where cw.pid == pid {
-        appRects.append(CGRect(x: cw.x, y: cw.y, width: cw.w, height: cw.h))
-    }
-    if !appRects.isEmpty {
-        var anyVisible = false
-        for r in appRects { if rectMostlyVisible(r, pid) { anyVisible = true; break } }
-        if !anyVisible {
-            appsLock.lock()
-            appsOut.append(["app": NSRunningApplication(processIdentifier: pid)?.localizedName ?? "", "pid": Int(pid), "windows": [], "items": []])
-            appsLock.unlock()
-            group.leave()
-            return
-        }
-    }
     let appEl = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(appEl, 0.5)
     AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -144,17 +105,6 @@ for pid in cgPids {
             if let s = axSize(el, kAXSizeAttribute) { w = Double(s.width); h = Double(s.height) }
         } else if let wr = winRect {
             x = Double(wr.origin.x); y = Double(wr.origin.y); w = Double(wr.width); h = Double(wr.height)
-        }
-        // Only keep elements actually visible on screen: if a higher-z window
-        // from another app covers the element center, drop it (occluded app).
-        if hasBounds && w > 0 && h > 0 {
-            let cx = x + w / 2, cy = y + h / 2
-            for cw in cgStack {
-                if cx >= cw.x && cx <= cw.x + cw.w && cy >= cw.y && cy <= cw.y + cw.h {
-                    if cw.pid != pid { return }
-                    break
-                }
-            }
         }
         let key = "\(role)|\(t)|\(Int(x/10))|\(Int(y/10))"
         if seen.contains(key) { return }
@@ -208,7 +158,6 @@ for pid in cgPids {
             } else {
                 windowsOut.append(["title": clip(title, 160)])
             }
-            if !rect.isNull && !rectMostlyVisible(rect, pid) { continue }
             walk(w, 1, rect.isNull ? nil : rect)
         }
     }
