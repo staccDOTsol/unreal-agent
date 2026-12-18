@@ -1103,6 +1103,7 @@ func startAdmin() {
 	})
 	mux.HandleFunc("/sim_mic", handleSimMic)
 	mux.HandleFunc("/display", handleDisplay)
+	mux.HandleFunc("/listen", handleListen)
 	mux.HandleFunc("/self", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(selfAwareness())
@@ -1344,6 +1345,7 @@ func main() {
 	if v := strings.TrimSpace(os.Getenv("HOME")); v != "" {
 		skyHome = v
 	}
+	initLocalListen()
 	cfg, err := settings.LoadOrMigrate(skyHome)
 	if err == nil {
 		skyCfg = cfg
@@ -3296,6 +3298,18 @@ func micLoop() {
 	loudTicks := 0
 	for {
 		time.Sleep(160 * time.Millisecond)
+		if !localListenEnabled.Load() {
+			micMu.Lock()
+			micPackets = nil
+			speechOn = false
+			speechPackets = nil
+			speechSilentTicks = 0
+			pendingSpeechQueue = nil
+			micMu.Unlock()
+			idleTicks = 0
+			loudTicks = 0
+			continue
+		}
 		micMu.Lock()
 		if time.Now().Before(micCooldown) || ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) {
 			// drop our own TTS/echo tail unless low-echo barge-in is enabled

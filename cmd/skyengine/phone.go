@@ -207,6 +207,13 @@ func startPhoneServer() {
 		}
 		handleDisplay(w, r)
 	})
+	mux.HandleFunc("/api/listen", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(r) {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		handleListen(w, r)
+	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "lane": voiceLaneID(), "tailscale_ip": tailscaleIPv4()})

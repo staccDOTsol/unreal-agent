@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -65,5 +66,25 @@ func TestExecCUCommandLocalAnnotationsSafe(t *testing.T) {
 	res = execCUCommandLocal("test", map[string]any{"type": "bogus.command"})
 	if ok, _ := res["ok"].(bool); ok {
 		t.Fatalf("bogus command should fail: %#v", res)
+	}
+}
+
+func TestListenToggle(t *testing.T) {
+	_ = os.Remove(listenMarkerPath())
+	localListenEnabled.Store(true)
+	if setLocalListen(false) {
+		t.Fatal("setLocalListen(false) returned true")
+	}
+	if localListenEnabled.Load() {
+		t.Fatal("local listen should be disabled")
+	}
+	if _, err := os.Stat(listenMarkerPath()); err != nil {
+		t.Fatalf("marker missing: %v", err)
+	}
+	if !setLocalListen(true) || !localListenEnabled.Load() {
+		t.Fatal("re-enable failed")
+	}
+	if _, err := os.Stat(listenMarkerPath()); !os.IsNotExist(err) {
+		t.Fatalf("marker should be removed: %v", err)
 	}
 }

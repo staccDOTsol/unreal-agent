@@ -175,6 +175,9 @@ func vpConnLoop(conn net.Conn) {
 
 func vpDispatchLoop() {
 	for item := range vpDispatchCh {
+		if !localListenEnabled.Load() {
+			continue
+		}
 		timeout := time.Now().Add(25 * time.Second)
 		for time.Now().Before(timeout) {
 			micMu.Lock()
@@ -229,6 +232,9 @@ func vpStartRecLocked(mode vpRecMode, includePreRoll bool) {
 }
 
 func vpHandleFrame(frame []int16) {
+	if !localListenEnabled.Load() {
+		return
+	}
 	rms := vpRMSFloat(frame)
 	now := time.Now()
 	micMu.Lock()
