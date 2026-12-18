@@ -126,6 +126,9 @@ var (
 	speechPackets     [][]byte
 	speechSilentTicks int
 	speechStartedAt   time.Time
+	// utterances salvaged when the app closes a session mid/right-after speech
+	pendingSpeech   [][]byte
+	pendingSpeechMs int64
 )
 
 func nextAttempt() int { attemptMu.Lock(); attemptN++; n := attemptN; attemptMu.Unlock(); return n }
@@ -314,10 +317,7 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 		logf(`{"pc_state":%q}`, state.String())
 		if state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateDisconnected {
 			micMu.Lock()
-			micPackets = nil
-			speechOn = false
-			speechPackets = nil
-			speechSilentTicks = 0
+			queueSpeechLocked()
 			micMu.Unlock()
 		}
 	})
@@ -613,6 +613,7 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 				if currentDC == negotiatedDC {
 					currentDC = nil
 				}
+				queueSpeechLocked()
 				micMu.Unlock()
 				mirrorRemoteInk(map[string]any{"type": "computer.annotations.clear"})
 				appendLog(dcPath, "dc0 closed")
@@ -695,6 +696,7 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 						if currentDC == negotiatedDC {
 							currentDC = nil
 						}
+						queueSpeechLocked()
 						micMu.Unlock()
 						mirrorRemoteInk(map[string]any{"type": "computer.annotations.clear"})
 					}
@@ -2453,6 +2455,24 @@ func whisperWav(wav string) string {
 	return strings.TrimSpace(text)
 }
 
+// queueSpeechLocked preserves an in-progress utterance when the app closes
+// the session/peer-connection right after the user stops speaking, so the
+// turn can still be transcribed and answered on the next connection.
+func queueSpeechLocked() {
+	if speechOn && len(speechPackets) >= 15 {
+		pkts := append([][]byte(nil), speechPackets...)
+		if len(pkts) > 600 {
+			pkts = pkts[len(pkts)-600:]
+		}
+		pendingSpeech = pkts
+		pendingSpeechMs = time.Since(speechStartedAt).Milliseconds()
+	}
+	speechOn = false
+	speechPackets = nil
+	speechSilentTicks = 0
+	micPackets = nil
+}
+
 const vadSpeechRMS = 70
 
 // vadRMS decodes the trailing ~500ms of mic Opus packets with no dynamics
@@ -2510,6 +2530,15 @@ func micLoop() {
 				speechSilentTicks = 0
 			}
 			micMu.Unlock()
+			continue
+		}
+		if len(pendingSpeech) >= 15 {
+			pp := pendingSpeech
+			pm := pendingSpeechMs
+			pendingSpeech = nil
+			pendingSpeechMs = 0
+			micMu.Unlock()
+			processUtterance(pp, pm, true)
 			continue
 		}
 		if len(micPackets) < 8 {
@@ -2586,48 +2615,74 @@ func micLoop() {
 		speechSilentTicks = 0
 		micPackets = nil
 		gen := audioGen
-		dc := currentDC
 		held := time.Now().Before(ttsUntil) || micBusy || gen != audioGen
 		durMs := time.Since(speechStartedAt).Milliseconds()
 		micMu.Unlock()
 		if held || len(pkts) < 15 {
 			continue
 		}
-		// drop trailing silence packets (last ~2 ticks = 50 packets max)
-		if len(pkts) > 600 {
-			pkts = pkts[len(pkts)-600:]
-		}
-		logf(`{"vad_end":true,"pkts":%d,"ms":%d}`, len(pkts), durMs)
-		ogg := buildOggOpus(pkts)
-		wav, err := decodeOggToWav(ogg)
-		if err != nil {
-			logf(`{"mic_decode_error":%q,"pkts":%d}`, err.Error(), len(pkts))
-			continue
-		}
-		rms = wavRMS([]byte(wav))
-		t0 := time.Now()
-		text := strings.TrimSpace(whisperWav(wav))
-		sttMs := time.Since(t0).Milliseconds()
-		if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
-			logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
-			continue
-		}
-		if !regexp.MustCompile(`[A-Za-z0-9]`).MatchString(text) {
-			logf(`{"stt_dropped":%q,"rms":%d,"why":"punct","pkts":%d}`, text, rms, len(pkts))
-			continue
-		}
-		micMu.Lock()
-		if micBusy || time.Now().Before(micCooldown) || gen != audioGen {
-			micMu.Unlock()
-			continue
-		}
-		micBusy = true
-		micCooldown = time.Now().Add(400 * time.Millisecond)
-		micMu.Unlock()
-		logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d}`, text, rms, sttMs, len(pkts))
-		micBusy = false
-		handlePrompt(text, dc)
+		processUtterance(pkts, durMs, false)
 	}
+}
+
+// processUtterance transcribes one complete speech segment and hands the text
+// to handlePrompt. When allowWaitDC is true (the app closed the session right
+// after the user spoke), it waits for the app's reconnect before answering.
+func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
+	if len(pkts) < 15 {
+		return
+	}
+	if len(pkts) > 600 {
+		pkts = pkts[len(pkts)-600:]
+	}
+	logf(`{"vad_end":true,"pkts":%d,"ms":%d,"deferred":%v}`, len(pkts), durMs, allowWaitDC)
+	ogg := buildOggOpus(pkts)
+	wav, err := decodeOggToWav(ogg)
+	if err != nil {
+		logf(`{"mic_decode_error":%q,"pkts":%d}`, err.Error(), len(pkts))
+		return
+	}
+	rms := wavRMS([]byte(wav))
+	t0 := time.Now()
+	text := strings.TrimSpace(whisperWav(wav))
+	sttMs := time.Since(t0).Milliseconds()
+	if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
+		logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
+		return
+	}
+	if !regexp.MustCompile(`[A-Za-z0-9]`).MatchString(text) {
+		logf(`{"stt_dropped":%q,"rms":%d,"why":"punct","pkts":%d}`, text, rms, len(pkts))
+		return
+	}
+	micMu.Lock()
+	if micBusy || time.Now().Before(micCooldown) {
+		micMu.Unlock()
+		logf(`{"stt_dropped":%q,"rms":%d,"why":"busy"}`, text, rms)
+		return
+	}
+	micBusy = true
+	micCooldown = time.Now().Add(400 * time.Millisecond)
+	dc := currentDC
+	micMu.Unlock()
+	waited := false
+	if dc == nil && allowWaitDC {
+		deadline := time.Now().Add(18 * time.Second)
+		for dc == nil && time.Now().Before(deadline) {
+			time.Sleep(120 * time.Millisecond)
+			micMu.Lock()
+			dc = currentDC
+			micMu.Unlock()
+		}
+		waited = dc != nil
+	}
+	logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d,"waited_dc":%v}`, text, rms, sttMs, len(pkts), waited)
+	micMu.Lock()
+	micBusy = false
+	micMu.Unlock()
+	if dc == nil {
+		return
+	}
+	handlePrompt(text, dc)
 }
 
 func latestFrameNTPms() int64 {
