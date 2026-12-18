@@ -129,15 +129,20 @@ func printHelp(w io.Writer) {
   divebar remote model <host> [model]
                           SSH-tunnel a local model server on a remote GPU into the gateway
   divebar remote deploy [host...]
-                          install + start screencontroller on LAN SSH Macs
+                          install + start screencontroller + remoteink on LAN SSH Macs
   divebar config          show config
   divebar config set <key> <value>
-                          keys: provider model listen lanes_listen
-                                virtual_displays quadrants system_prompt whisper_model
+                          keys: provider model listen lanes_listen virtual_displays
+                                quadrants system_prompt whisper_model inference_mode
+                                cairn_port cairn_dir cairn_workers cairn_enabled
+                                cairn_autostart skydive_enabled skydive_variant
+                                skydive_admin skydive_cert skydive_key skydive_log
+                                skydive_dc_log skydive_binary skydive_restart
+                                screencontroller_port preflight_auto
   divebar model [id]      show or pin the model (/model works in chat too)
 
-Topology: every screen (physical display or virtual screen) is split into
-quadrants (default 4) and every quadrant is an independent async lane.
+Topology: every screen (physical, remote or virtual) is split into quadrants
+(default 4) and every quadrant is an independent async lane.
 Virtual screens get frames pushed to POST /api/screens/<id>/frame.
 `)
 }
@@ -568,6 +573,7 @@ func lanesCommand(home string, args []string, stdout, stderr io.Writer) int {
 		VirtualDisplays: config.VirtualDisplays,
 		Quadrants:       config.Quadrants,
 		SystemPrompt:    config.SystemPrompt,
+		WhisperModel:    config.WhisperModel,
 		RemoteScreens:   remoteScreens,
 	})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -796,6 +802,8 @@ func configCommand(home string, args []string, stdout, stderr io.Writer) int {
 		config.Quadrants = n
 	case "system_prompt":
 		config.SystemPrompt = value
+	case "whisper_model":
+		config.WhisperModel = value
 	case "inference_mode":
 		mode := strings.ToLower(strings.TrimSpace(value))
 		if mode != "local" && mode != "remote" {
@@ -838,6 +846,14 @@ func configCommand(home string, args []string, stdout, stderr io.Writer) int {
 		config.Skydive.Cert = value
 	case "skydive_key":
 		config.Skydive.Key = value
+	case "skydive_log":
+		config.Skydive.Log = value
+	case "skydive_dc_log":
+		config.Skydive.DCLog = value
+	case "skydive_binary":
+		config.Skydive.Binary = value
+	case "skydive_restart":
+		config.Skydive.Restart = value
 	case "screencontroller_port":
 		if n, err := strconv.Atoi(value); err == nil && n > 0 && n < 65536 {
 			config.Screencontroller.Port = n

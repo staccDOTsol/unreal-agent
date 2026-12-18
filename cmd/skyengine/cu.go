@@ -266,8 +266,88 @@ func runComputerUseAccount(goal string) (string, string) {
 	return runComputerUse(goal, send, 3)
 }
 
+// inkMirrorQueue is a per-host FIFO so mirrored strokes, text lines and the
+// closing clear arrive at the remote overlay in the same order they were
+// applied locally. Without this, a clear launched in its own goroutine can win
+// the race against an earlier ink stroke and leave stale marks on the remote.
+type inkMirrorQueue struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	items [][]byte
+}
+
+func newInkMirrorQueue() *inkMirrorQueue {
+	q := &inkMirrorQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *inkMirrorQueue) push(data []byte) {
+	q.mu.Lock()
+	q.items = append(q.items, data)
+	// Bound memory if a host has been unreachable for a long burst; keep the
+	// newest commands (including the final clear).
+	if len(q.items) > 256 {
+		q.items = q.items[len(q.items)-256:]
+	}
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+func (q *inkMirrorQueue) pop() []byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.items) == 0 {
+		q.cond.Wait()
+	}
+	item := q.items[0]
+	q.items = q.items[1:]
+	return item
+}
+
+var (
+	inkMirrorMu      sync.Mutex
+	inkMirrorQueues  = map[string]*inkMirrorQueue{}
+	sendInkMirrorSSH = defaultSendInkMirrorSSH // test seam
+)
+
+func inkQueueFor(host string) *inkMirrorQueue {
+	inkMirrorMu.Lock()
+	defer inkMirrorMu.Unlock()
+	q := inkMirrorQueues[host]
+	if q == nil {
+		q = newInkMirrorQueue()
+		inkMirrorQueues[host] = q
+		go func(h string, queue *inkMirrorQueue) {
+			for {
+				data := queue.pop()
+				sendInkMirrorSSH(h, data)
+			}
+		}(host, q)
+	}
+	return q
+}
+
+func defaultSendInkMirrorSSH(host string, data []byte) {
+	home, _ := os.UserHomeDir()
+	args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=accept-new"}
+	if home != "" {
+		if _, err := os.Stat(home + "/.ssh/config"); err == nil {
+			args = append(args, "-F", home+"/.ssh/config")
+		}
+		if _, err := os.Stat(home + "/.ssh/id_ed25519"); err == nil {
+			args = append(args, "-i", home+"/.ssh/id_ed25519")
+		}
+	}
+	args = append(args, host, "curl -s -m 2 -X POST -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8791/ink")
+	c := exec.Command("ssh", args...)
+	c.Stdin = bytes.NewReader(data)
+	_ = c.Run()
+}
+
 // mirrorRemoteInk forwards ink/clear commands to remote Mac overlays deployed
 // via `divebar remote deploy`-style RemoteInk.app + ink_server (port 8791).
+// Commands are enqueued in call order on a per-host FIFO worker.
 func mirrorRemoteInk(cmd any) {
 	m, ok := cmd.(map[string]any)
 	if !ok {
@@ -286,22 +366,6 @@ func mirrorRemoteInk(cmd any) {
 		return
 	}
 	for _, h := range hosts {
-		h := h
-		go func() {
-			home, _ := os.UserHomeDir()
-			args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=accept-new"}
-			if home != "" {
-				if _, err := os.Stat(home + "/.ssh/config"); err == nil {
-					args = append(args, "-F", home+"/.ssh/config")
-				}
-				if _, err := os.Stat(home + "/.ssh/id_ed25519"); err == nil {
-					args = append(args, "-i", home+"/.ssh/id_ed25519")
-				}
-			}
-			args = append(args, h, "curl -s -m 2 -X POST -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8791/ink")
-			c := exec.Command("ssh", args...)
-			c.Stdin = bytes.NewReader(b)
-			_ = c.Run()
-		}()
+		inkQueueFor(h).push(append([]byte(nil), b...))
 	}
 }

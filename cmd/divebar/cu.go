@@ -28,7 +28,7 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		base = strings.TrimRight(v, "/")
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|double] | dblclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | act <json> | agent <goal> | raw <json>")
+		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|middle|double] | dblclick x y | rightclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | scroll [dy] [dx] | drag x1 y1 x2 y2 [button] | label x y <text> | fill [color] | angle <degrees> | act <json> | agent <goal> | raw <json>")
 		return 2
 	}
 	sub := args[0]
@@ -151,6 +151,12 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": "label", "tool": "label", "x": x, "y": y, "text": strings.Join(rest[2:], " ")})
 	case "fill":
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": "fill", "tool": "fill", "color": strings.Join(rest, " ")})
+	case "angle":
+		degrees := 30
+		if len(rest) > 0 {
+			degrees, _ = strconv.Atoi(rest[0])
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "angle", "tool": "angle", "degrees": degrees})
 	case "act":
 		var req map[string]any
 		if json.Unmarshal([]byte(strings.Join(rest, " ")), &req) != nil {

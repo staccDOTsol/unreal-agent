@@ -32,6 +32,17 @@ STALE = [
     ("s_rect", {"type": "computer.rect", "from": [100, 100], "to": [200, 160], "drawing_id": "R1"}),
     ("u_sleep", {"type": "computer.sleep", "ms": 50}),
     ("u_wait", {"type": "computer.wait", "timestamp": 1.0}),
+    # remaining validated payloads from the docs wire matrix (stale = wire-valid)
+    ("s_scroll", {"type": "computer.scroll", "dy": 10, "dx": 0}),
+    ("s_drag", {"type": "computer.drag", "from": [100, 100], "to": [300, 300], "button": "left"}),
+    ("s_angle", {"type": "computer.angle", "degrees": 30}),
+    ("s_label", {"type": "computer.label", "at": [100, 100], "text": "hi"}),
+    ("s_fill", {"type": "computer.fill", "from": [60, 60], "to": [200, 200], "drawing_id": "F1"}),
+    ("s_box", {"type": "computer.box", "from": [60, 60], "to": [200, 200], "drawing_id": "B1"}),
+    ("s_line", {"type": "computer.line", "from": [60, 60], "to": [200, 200], "drawing_id": "L1"}),
+    ("s_platter", {"type": "computer.platter", "from": [60, 60], "to": [240, 180], "drawing_id": "P1"}),
+    ("s_circle", {"type": "computer.circle", "center": [200, 200], "radius": 40, "drawing_id": "C1"}),
+    ("s_arc", {"type": "computer.arc", "center": [200, 200], "radius": 40, "start_degrees": 0, "end_degrees": 90, "drawing_id": "A1"}),
 ]
 NEG = [
     ("n_rect_bare", {"type": "computer.rect"}, "invalid_command"),
@@ -167,9 +178,6 @@ def main():
     for name, cmd, expect in NEG:
         st, er = statuses(name)
         joined = " ".join(er) + " " + " ".join(st.values())
-        if expect not in joined and name == "n_ink_bad":
-            # wire-valid; needs a live match to hit the executor validator
-            pass
         record(name, expect in joined, {"statuses": list(st.values())[:3], "errors": [e[:140] for e in er[:2]]})
 
     report["when"] = time.strftime("%Y-%m-%d %H:%M:%S")

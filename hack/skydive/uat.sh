@@ -5,11 +5,15 @@ D="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$D/../.." && pwd)"
 DC=/tmp/sky_dc.log
 ENG=/tmp/sky_engine.log
-GO=/opt/homebrew/bin/go
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
+GO="$(command -v go || echo /opt/homebrew/bin/go)"
 # build helper tools once
-mkdir -p "$D/bin"
+mkdir -p "$D/bin" "$HOME/.unreal-agent/bin" "$HOME/.local/bin"
 for t in axdump pressbtn typefocus key pressname; do
   [ -x "$D/bin/$t" ] || swiftc -O "$D/tools/$t.swift" -o "$D/bin/$t" 2>/dev/null || true
+done
+for t in skyocr skywindows; do
+  [ -x "$HOME/.unreal-agent/bin/$t" ] || swiftc -O "$D/tools/$t.swift" -o "$HOME/.unreal-agent/bin/$t" 2>/dev/null || true
 done
 T0=$(date +%s)
 die() { echo "FAIL(early, +$(( $(date +%s) - T0 ))s): $*"; exit 1; }
@@ -17,9 +21,13 @@ ok()  { echo "PASS (+$(( $(date +%s) - T0 ))s) $*"; }
 need() { local t=$1 desc=$2; shift 2; local end=$(( $(date +%s) + t ));
   while [ "$(date +%s)" -lt "$end" ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done; die "$desc"; }
 
-mkdir -p "$HOME/.unreal-agent/bin"
 ( cd "$REPO" && "$GO" build -o "$HOME/.unreal-agent/bin/skyengine" ./cmd/skyengine ) || die "go build cmd/skyengine"
+( cd "$REPO" && "$GO" build -o "$HOME/.local/bin/divebar" ./cmd/divebar ) || die "go build cmd/divebar"
 ok "build"
+# Root (osascript) cannot rely on our HOME/shell; materialize the canonical
+# restart script under /tmp with the engine path expanded for this user.
+sed -e "s#/Users/stacc/#$HOME/#g" "$D/restart_engine.sh" > /tmp/restart_engine.sh
+chmod 755 /tmp/restart_engine.sh
 osascript -e 'do shell script "/tmp/restart_engine.sh" with administrator privileges' >/dev/null 2>&1
 need 8 "engine admin API" curl -s --max-time 1 http://127.0.0.1:8599/status
 ok "engine up"
@@ -49,7 +57,7 @@ ok "cu click executed (agent-driven)"
 
 echo "== remote ink overlay check (LAN SSH mac hosts)"
 for host in $(python3 -c "import json,os;c=json.load(open(os.path.expanduser('~/.unreal-agent/config.json')));print(' '.join(c.get('screencontroller',{}).get('hosts',[])))" 2>/dev/null); do
-  if timeout 10 ssh -o BatchMode=yes -o ConnectTimeout=4 "$host" "grep -q 'UAT OK' ~/.unreal-agent/ink.json ~/.unreal-agent/ink-history.jsonl 2>/dev/null" 2>/dev/null; then
+  if ssh -o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=2 -o ServerAliveCountMax=2 "$host" "grep -q 'UAT OK' ~/.unreal-agent/ink.json ~/.unreal-agent/ink-history.jsonl 2>/dev/null" 2>/dev/null; then
     ok "remote ink mirrored on $host"
   else
     die "remote ink not mirrored on $host (overlay/ink_server or TCC)"

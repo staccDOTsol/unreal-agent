@@ -27,7 +27,7 @@ divebar         # 60-second setup wizard
 - **Talks and listens.** Local STT (whisper large-v3-turbo, noise-gated, fan-proof), local LLM first for snappy answers, TTS back through the session.
 - **Coordinates.** Cairn fact/intent/hint graph + pi workers behind the gateway for multi-agent swarms; one worker per lane.
 - **Remote ink.** Draw on the other Mac too: `RemoteInk` overlay deployed over SSH, mirrored strokes from the engine.
-- **No vendor lock-in.** DeepSeek, OpenRouter, Anthropic, OpenAI, Ollama, llama-server, local GGUFs — pick per machine, toggle local/remote inference.
+- **No vendor lock-in.** DeepSeek, OpenRouter, Anthropic, OpenAI, Ollama, llama-server, local GGUFs — pick per machine; the gateway speaks the OpenAI Responses API ("new API") or local OpenAI/Ollama routes, and Skyengine answers local 9B first with gateway fallback.
 
 ## Feature matrix
 
@@ -39,7 +39,7 @@ divebar         # 60-second setup wizard
 | **Lanes** | 4 quadrants per display, virtual displays on demand (`POST /api/virtual-displays`, frames fed via `POST /api/screens/<id>/frame`), remote displays over SSH, per-turn picking (explicit → pointer 250 ms cache → main Q0), writer lock for click/insert/plan |
 | **Topology** | One window id; window→quadrant placement (`skywindows`), `/api/topology`, `/api/windows`, `/api/pick` by window |
 | **Governor** | 60 s prune commands, 5 min disk headroom check, 30 min purge stale `/tmp` + trim logs, layout-change frame freeing; `/api/gov` |
-| **Computer use** | `/obs` (screenshot+OCR+windows), `/act` (click/type/press/scroll/drag/draw/ink/drawtext/label/fill/erase/clear/inspect/sleep), `/agent` (observe→decide→act loop, gateway deepseek planner + local 9B fallback) |
+| **Computer use** | `/obs` (screenshot+OCR+windows), `/act` (click/type/press/scroll/drag/draw/ink/drawtext/label/fill/angle/erase/clear/inspect/sleep), `/agent` (observe→decide→act loop, gateway deepseek planner + local 9B fallback) |
 | **Voice** | Mic RTP → Ogg → denoise → whisper large-v3-turbo (confidence-gated, silence-padded) → fast answer → multi-line ink text → TTS; echo guard, fan/ambient filter |
 | **Skydive hijack** | `cmd/skyengine`: local realtime backend over TLS — session variants, prompt/answer, ink canvas (`pen`/`text1`/`eraser`/`selection`/`clear`), labels, TTS, command results; full wire matrix in `docs/SKY_HIJACK.md` |
 | **Remote Macs** | `divebar remote deploy <host>` installs `screencontroller` (:8790) + `divebar remoteink` (:8791, click-through overlay window) over LAN/Tailscale SSH; `computer.ink`/`annotations.clear` mirrored from the engine |
@@ -59,7 +59,7 @@ divebar cu agent "draw a red heart on the right and write hi at the top"
 divebar swarm "research X"   # Cairn multi-agent coordination
 ```
 
-The hijacked Skydive engine lives in `cmd/skyengine`; its admin API (`127.0.0.1:8599`) and UAT (`hack/skydive/uat.sh`, fast-fail, 22 checks) keep it honest.
+The hijacked Skydive engine lives in `cmd/skyengine`; its admin API (`127.0.0.1:8599`) and UAT (`hack/skydive/uat.sh`, fast-fail, 32 checks) keep it honest. `docs/SKY_HIJACK.md` maps the app's full command grammar (including the remaining unvalidated move/hotkey/canvas/polyline payloads) against what is already wired and tested.
 
 ## Docs
 

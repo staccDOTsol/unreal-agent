@@ -94,6 +94,7 @@ type Manager struct {
 	gatewayURL   string
 	client       *http.Client
 	systemPrompt string
+	whisperModel string
 	home         string
 
 	commandsMu    sync.Mutex
@@ -137,6 +138,7 @@ type Options struct {
 	GatewayURL      string
 	Client          *http.Client
 	SystemPrompt    string
+	WhisperModel    string
 	Home            string
 	VirtualDisplays int
 	Quadrants       int
@@ -167,7 +169,8 @@ func NewManager(options Options) *Manager {
 	}
 	manager := &Manager{
 		screens: screens, gatewayURL: gatewayURL, client: client,
-		systemPrompt: systemPrompt, quadrants: quadrants, home: options.Home,
+		systemPrompt: systemPrompt, whisperModel: strings.TrimSpace(options.WhisperModel),
+		quadrants: quadrants, home: options.Home,
 		virtualCount: options.VirtualDisplays, screensByID: map[string]*Screen{},
 		lanes: map[string]*Lane{}, remotes: options.RemoteScreens,
 		windowID: fmt.Sprintf("window-%d-%d", os.Getpid(), time.Now().Unix()),

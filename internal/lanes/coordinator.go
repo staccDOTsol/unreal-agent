@@ -346,11 +346,14 @@ func Transcribe(ctx context.Context, audio []byte, filename, modelPath string, h
 }
 
 func resolveWhisperModel(modelPath, home string) string {
+	if strings.HasPrefix(modelPath, "~/") && home != "" {
+		modelPath = filepath.Join(home, strings.TrimPrefix(modelPath, "~/"))
+	}
 	candidates := []string{modelPath}
 	if home != "" {
 		candidates = append(candidates,
-			filepath.Join(home, "fullstacc-factory", "models", "ggml-small.en.bin"),
 			filepath.Join(home, "fullstacc-factory", "models", "ggml-large-v3-turbo-q5_0.bin"),
+			filepath.Join(home, "fullstacc-factory", "models", "ggml-small.en.bin"),
 			filepath.Join(home, ".cache", "whisper", "ggml-base.en.bin"),
 		)
 	}

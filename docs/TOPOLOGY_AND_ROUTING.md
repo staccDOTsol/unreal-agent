@@ -45,7 +45,9 @@ compat). Topology is re-synced on startup, on display change, and on virtual
 display count change — not on every turn.
 
 Ops: `look` (crop/read; no lock), `click`, `insert`, `plan` (take the writer
-lock held on the M3 next to the window buffer). Halo never holds the pointer.
+lock for the whole turn, enforced by `POST /api/turn` via `StartRoutedTurn` as
+well as the synchronous `RouteTurn`; held on the M3 next to the window buffer).
+Halo never holds the pointer.
 
 ## Resource governor (`internal/lanes/topology.go`)
 
@@ -86,8 +88,13 @@ Manual trigger: `POST /api/gov` or `divebar` lanes API. Stats appear in
   `cairn/port`, `cairn/dispatch.yaml`, `cairn/pi/{models.json,settings.json}`.
   Workers default to `quadrants × (1 physical + virtual_displays)` = 8 lanes.
 - `divebar config` prints the merged JSON; `divebar config set <key> <value>`
-  supports `inference_mode`, `cairn_*`, `skydive_*`, `screencontroller_*`,
-  `preflight_auto` plus the original keys.
+  supports `provider model listen lanes_listen virtual_displays quadrants
+  system_prompt whisper_model inference_mode cairn_port cairn_dir cairn_workers
+  cairn_enabled cairn_autostart skydive_enabled skydive_variant skydive_admin
+  skydive_cert skydive_key skydive_log skydive_dc_log skydive_binary
+  skydive_restart screencontroller_port preflight_auto`. The engine honors
+  `skydive.log` / `skydive.dc_log` (env `SKY_LOG`/`SKY_DC_LOG` still win) and
+  `whisper_model` for STT; lanes/remote-audio STT also read `whisper_model`.
 
 ## Startup sus / inference smoke (`internal/preflight`)
 
@@ -112,15 +119,16 @@ Quick on start, async in background (`preflight.RefreshAsync`), cached at
 
 `cmd/divebar screencontroller` (loopback HTTP `127.0.0.1:8790`): `/health`,
 `/info`, `/screen.png` (macOS `screencapture`). `divebar remote deploy mac1`
-copies the divebar binary over LAN SSH, starts the service detached, verifies
-`/health`, and records the host in `remotes` + `screencontroller.hosts`.
-Preflight reports which hosts have it live.
+copies the divebar binary over LAN SSH, starts `screencontroller` and
+`remoteink` (:8791 overlay) detached, verifies `/health` on both, and records
+the host in `remotes` + `screencontroller.hosts` (the engine mirrors ink/clear
+to those hosts in FIFO order). Preflight reports which hosts have it live.
 
 ## UAT
 
 - `bash hack/skydive/uat.sh` — full hijack E2E in ~20–24 s, fail-fast:
   engine build/restart → Skydive session → real UI prompt → input.accepted →
-  answer → ink (clear/text1/pen) → 22-check feature suite → label → TTS.
+  answer → ink (clear/text1/pen) → 32-check feature suite → label → TTS.
 - `divebar preflight --wait --json` — CLI/SSH/model smoke report.
 - `divebar topology` + lanes `/api/topology`, `/api/pick`, `/api/gov`.
 

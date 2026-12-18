@@ -251,6 +251,7 @@ Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> 
 {"tool":"erase"} {"tool":"clear"} {"tool":"inspect"} {"tool":"sleep","ms":300}
 {"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
 {"tool":"label","x":<int>,"y":<int>,"text":"<short>"} {"tool":"fill","color":"red"}
+{"tool":"angle","degrees":<int -360..360>}
 {"tool":"done","answer":"<short final reply to the user>"}
 Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.`, picW, picH)
 	history := []string{}
@@ -476,6 +477,16 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 	case "fill":
 		return map[string]any{"type": "computer.fill", "from": []int{60, 60}, "to": []int{picW - 60, picH - 60}, "style": map[string]any{"fill": parseColor(strings.ToLower(str("color")), str("color"))}, "drawing_id": "agentfill"},
 			"Filled."
+	case "angle":
+		degrees := num("degrees", 30)
+		if degrees < -360 {
+			degrees = -360
+		}
+		if degrees > 360 {
+			degrees = 360
+		}
+		return map[string]any{"type": "computer.angle", "degrees": degrees},
+			fmt.Sprintf("Angled cursor %d degrees.", degrees)
 	case "drawtext":
 		txt := str("text")
 		if txt == "" {

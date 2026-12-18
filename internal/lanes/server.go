@@ -26,7 +26,7 @@ func NewServer(manager *Manager) http.Handler {
 					writeAPIError(w, http.StatusBadRequest, "empty_audio", "send audio bytes")
 					return
 				}
-				transcript, err := Transcribe(r.Context(), audio, "", "", manager.home)
+				transcript, err := Transcribe(r.Context(), audio, "", manager.whisperModel, manager.home)
 				if err != nil {
 					writeAPIError(w, http.StatusUnprocessableEntity, "transcription_failed", err.Error())
 					return
@@ -81,13 +81,12 @@ func NewServer(manager *Manager) http.Handler {
 				if request.Quadrant != nil {
 					q = *request.Quadrant
 				}
-				lane, err := manager.PickTurn(request.Display, q, request.X, request.Y)
+				lane, err := manager.StartRoutedTurn(strings.TrimSpace(request.Prompt), request.Display, q, request.X, request.Y, request.Op)
 				if err != nil {
 					writeAPIError(w, http.StatusNotFound, "lane_not_found", err.Error())
 					return
 				}
-				started := manager.BroadcastAsync(strings.TrimSpace(request.Prompt), []string{lane.ID})
-				writeJSON(w, http.StatusAccepted, map[string]any{"started": started, "lane_id": lane.ID, "window_id": manager.windowID, "op": defaultOp(request.Op)})
+				writeJSON(w, http.StatusAccepted, map[string]any{"started": 1, "lane_id": lane.ID, "window_id": manager.windowID, "op": defaultOp(request.Op)})
 				return
 			}
 			started := manager.BroadcastAsync(strings.TrimSpace(request.Prompt), request.Lanes)

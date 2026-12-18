@@ -6,16 +6,24 @@ engine terminates TLS on `127.0.0.1:443`, answers the signaling offer with our o
 WebRTC peer, and drives the app's data channel protocol directly.
 
 ## Run
-- `restart_engine.sh` (root; binds :443) — canonical binary in this dir.
-  `/tmp/restart_engine.sh` is a thin wrapper used by the UAT (root can't read ~/Documents).
-- `bash uat.sh` — fast-fail full E2E UAT, target ~21s. Writes `uat_report.json`, `uat_screen.png`.
+- `restart_engine.sh` (root; binds :443) — canonical launcher for
+  `~/.unreal-agent/bin/skyengine` (override with `SKY_ENGINE_BIN`).
+  `uat.sh` materializes a `/tmp/restart_engine.sh` copy with the invoking
+  user's home expanded because the root osascript cannot rely on `$HOME`.
+- `bash uat.sh` — fast-fail full E2E UAT, target ~21s. Builds `skyengine`,
+  `divebar`, and the Swift helpers (`hack/skydive/bin/` + `~/.unreal-agent/bin/skyocr`,
+  `skywindows`), writes `uat_report.json`, `uat_screen.png`.
 - Admin/UAT HTTP API (plain) on `127.0.0.1:8599`:
   - `GET /status` {dc, busy, session, frame_ntp_ms}
   - `POST /send` {name, command, stale?} raw `computer.commands` scan
   - `POST /prompt` {text} admin-driven model turn
   - `POST /turn` {text, answer?, commands[]} admin turn with extra commands
   - `POST /queue` {answer?, commands[]} queue commands; executed inside next real app prompt turn
-- `bin/` precompiled AX helpers (axdump, pressbtn, typefind/typefocus, key, pressname).
+  - `GET /obs`, `POST /act`, `POST /agent` computer-use endpoints (below)
+  - `POST /event` raw event; `POST /coord` Cairn ask
+- `bin/` AX helpers are compiled on first UAT run from `hack/skydive/tools/*.swift`
+  (axdump, pressbtn, typefocus, key, pressname); `skyocr`/`skywindows` install to
+  `~/.unreal-agent/bin/`.
 
 ## How the hijack works
 - `/etc/hosts` maps chatgpt.com/ab.chatgpt.com -> 127.0.0.1 (divebar entries).
@@ -24,24 +32,40 @@ WebRTC peer, and drives the app's data channel protocol directly.
 - WebRTC: twin works with the app's offer; first negotiated DC id 0.
 - On DC open send `session.created` variant 130:
   `{"type":"session.created","event_id":...,"session":{"id":<offer sid>,"state_revision":<from offer
-  state_snapshot>,"history":<offer history>,"window_index":<history.number>}}`.
-  Variant pinned (SKY_VARIANT env or 130; SKY_VARIANT_SCAN=1 enables scan).
+  state_snapshot>,"history":<offer history>,"window_index":0}}`.
+  Variant 131 sends `window_index:<history.number>`. Pinned to 130 (`SKY_VARIANT` env or
+  config `skydive.variant`); `SKY_VARIANT_SCAN=1` scans variants and takes precedence over
+  the pinned config value.
 - App -> engine events seen: `input.text.append`, `telemetry.report`, `computer.command.results`,
   `computer.input.nack`, `client.error`, `session.close` (end of turn; app reconnects ~2s later).
 - Engine -> app: `input.accepted`, `computer.commands`, `computer.label.updated`,
   `computer.inspect.started`, plus TTS audio over the outbound Opus track, mic/STT loop inbound.
 
 ## Turn flow (handlePrompt)
-1. prompt (typed/voice -> input.text.append -> input.accepted, or admin API -> synthetic input.accepted)
-2. answer: divebar gateway :8494, fallback deepseek-flash :8484; admin /queue or /turn can force answer
+1. prompt (typed/voice -> `input.text.append` -> `input.accepted`, or admin API -> synthetic `input.accepted`)
+2. routing:
+   - forced `answer` from `/queue` or `/turn` short-circuits everything
+   - deterministic `planTools` handles clear/inspect/click/press/type/draw text/shapes
+   - imperative or screen-directed prompts (`/agent <goal>`, click/draw/scroll/what's on my screen…)
+     run the model-driven observe→decide→act loop (`runComputerUse`, up to 3 steps, 16 s budget)
+     unless `SKY_AGENT_OFF=1`. Planner: gateway deepseek (`:8484`) first, local 9B (`:8088`) fallback.
+   - plain questions: local 9B `:8088` first -> gateway `:8484` -> deterministic
+     "click on <target>" OCR/window resolver -> Cairn (`:8099`) -> `divebar` lanes gateway
+     (`:8494/api/command`) -> deepseek-flash gateway fallback (`:8484/v1/chat/completions`).
+     The gateway speaks OpenAI Responses API ("new API") or local OpenAI/Ollama routes.
 3. `computer.inspect.started`
 4. `computer.commands`:
-   a. `computer.annotations.clear`
-   b. `computer.ink` tool=text1: draws the answer text (cyan) at 70,560
-   c. `computer.ink` tool=pen: red underline frame at y=590..620
-   d. any queued extras (feature suite / user commands)
+   a. `computer.annotations.clear` (local + mirrored remote ink; per-host FIFO queue)
+   b. agent/tool commands (if any)
+   c. `computer.ink` tool=text1: draws the answer text (cyan), wrapped up to 4×68 chars at y=500+
+   d. `computer.ink` tool=pen: red underline frame at y=620..642
+   e. any queued extras (feature suite / user commands)
 5. `computer.label.updated` {label_id,title=answer}
-6. TTS: `say` -> ffmpeg Opus -> RTP; then 6s mic cooldown to avoid speaker feedback loops.
+6. TTS: `say` -> ffmpeg Opus -> RTP; `ttsUntil` echo guard covers the audio stream + 650 ms;
+   post-turn mic cooldown is 2.5 s.
+7. After TTS the same turn-generation clears local ink and mirrors clear to remote overlays
+   (`pendingClear` retries on reconnect; dc close/exit also mirrors clear). A newer prompt
+   bumps `turnGen` so a delayed clear never erases new ink.
 
 ## Wire protocol findings (empirical, version 26.1214.1002552)
 - Capabilities advertised in signaling: `computer.drawing.supported = ["ink","annotations.clear"]`,
@@ -74,42 +98,51 @@ WebRTC peer, and drives the app's data channel protocol directly.
 - App ends each turn with `session.close` then reconnects (~2s); engine clears currentDC on it
   and admin turns wait for a fresh DC + idle (waitDC). Running the whole suite inside the app's
   own prompt turn avoids that lifecycle entirely.
-- Mic path: app->engine RTP Opus -> Ogg -> WAV -> whisper.cpp (model path SKY_WHISPER_MODEL or
-  ~/fullstacc-factory/models/ggml-small.en.bin) -> handlePrompt. Speaker audio (TTS/music) feeds
-  back through the mic; 6s cooldown after TTS mitigates self-loops.
+- Mic path: app->engine RTP Opus -> Ogg -> WAV (ffmpeg highpass/lowpass/afftdn/dynaudnorm +
+  0.4 s silence pad) -> whisper-cli JSON confidence gate (`no_speech_prob>0.55` or
+  `avg_logprob<-0.85` drops ambient noise) -> handlePrompt. Model resolution order:
+  `SKY_WHISPER_MODEL` env -> config `whisper_model` -> local
+  `~/fullstacc-factory/models/ggml-large-v3-turbo-q5_0.bin`, `ggml-small.en.bin`,
+  `ggml-base.en.bin` (first existing). Speaker audio feeds back through the mic; `ttsUntil`
+  plus post-turn mic cooldown mitigate self-loops.
 
 ## UAT matrix (`uat.sh`, ~21s, fail-fast)
-- build; engine admin up; patched Skydive launcher starts session (presses "Speak to Skydive" if idle)
+- build skyengine+divebar (+ Swift helpers on first run); engine admin up; patched Skydive
+  launcher starts session (presses "Speak to Skydive" if idle)
 - real UI type + Enter -> input.text.append -> input.accepted -> answer -> inspect -> ink
   clear/text1/pen -> label -> tts_sent
-- feature suite in same turn (22 checks, ~2-4s):
-  clear, pen, text1, eraser, selection, task.activate/dismiss/finish (executor env errors ok),
-  confirm.cancel, sleep, wait, canvas.list, inspect (inspection_pending ok),
-  stale wire-valid checks for press(char/key), click, text, styled ink, rect,
-  negatives: bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size".
-- assertions over dc/engine logs + reports -> uat_report.json (last run: 22 passed, 0 failed,
-  overall PASS in ~21s total).
+- feature suite in same turn (32 checks, ~2-4 s):
+  - fresh (11): clear, pen, text1, eraser, selection, task.activate/dismiss/finish
+    (executor env errors ok), confirm.cancel, canvas.list, inspect (inspection_pending ok)
+  - stale wire-valid (18): press(char/key), click, text, styled ink, rect, sleep, wait,
+    scroll, drag, angle, label, fill, box, line, platter, circle, arc
+  - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
+- assertions over dc/engine logs + reports -> uat_report.json (last run: 22/22 before the
+  wire-matrix expansion; UAT now asserts 32/32).
 
-## Agent-in-the-loop computer use (no autonomy)
+## Computer use (agent-in-the-loop + prompt-routed agent)
 
-The hijacked Skydive session is the executor + feedback channel; an external
-agent drives it (nothing runs autonomously on normal prompts).
+The hijacked Skydive session is the executor + feedback channel. Plain questions are
+answered directly; imperative/screen-directed prompts and `divebar cu agent` run the
+model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OFF=1`).
 
 - `divebar cu obs [--png]` → screenshot + Vision OCR items in picture coords
   (1024x660), frontmost app, window list. (`GET /obs`)
-- `divebar cu click X Y [right|middle|double]`, `type`, `press`, `draw`, `drawtext`,
-  `erase`, `clear`, `inspect`, `sleep`, `act <json>` → executes through
-  `computer.commands` and returns the app's `computer.command.results` /
-  `client.error` feedback synchronously (`POST /act`).
-- `divebar cu agent "<goal>"` or prompt prefix `/agent <goal>` → explicit
-  model-driven observe→decide→act loop (local 9B at :8088 first, gateway
-  fallback), up to 5 steps. Normal prompts never auto-run tools.
+- `divebar cu click X Y [right|middle|double]`, `dblclick`, `rightclick`, `type`, `press`,
+  `draw`, `drawtext`, `erase`, `clear`, `inspect`, `sleep`, `scroll [dy] [dx]`,
+  `drag x1 y1 x2 y2 [button]`, `label x y <text>`, `fill [color]`, `angle <degrees>`,
+  `act <json>`, `agent <goal>`, `raw <json>` → executes through `computer.commands` and
+  returns the app's `computer.command.results` / `client.error` feedback synchronously
+  (`POST /act`).
+- `divebar cu agent "<goal>"` or prompt prefix `/agent <goal>` → explicit model-driven
+  observe→decide→act loop, up to 3 steps, 16 s budget. Planner: gateway deepseek first,
+  local 9B fallback. Normal questions never use the tool loop.
 - Latency: in-memory result bus + calibrated frame-timestamp fast path; a click
   round-trip is typically 60–550 ms. `/obs` ≈ 0.8–2 s (screencapture + OCR).
-- Tool alphabet exposed to the agent: click(left/right/middle, double), type
-  literal text, press key, draw ink shapes/text, erase/clear ink, inspect,
-  sleep, done. (Legacy wire verbs like move/scroll/drag have no validated
-  payload on this app build and are intentionally not exposed.)
+- Tool alphabet exposed to the agent: click(left/right/middle), type literal text,
+  press key, draw ink shapes/text, ink, erase/clear, inspect, sleep, scroll, drag,
+  label, fill, angle, done. (`divebar cu click` count/double currently maps to one
+  command payload; the wire double-click payload is not validated yet.)
 
 ## Validated wire payloads (fuzz round 2, stale_context = wire-valid)
 - scroll: `{"type":"computer.scroll","dy":10,"dx":0}` (both dy & dx required; optional at/absolute/relative/ms/from).
@@ -117,4 +150,41 @@ agent drives it (nothing runs autonomously on normal prompts).
 - angle: `{"type":"computer.angle","degrees":30}` (optional center/radius).
 - label: `{"type":"computer.label","at":[100,100],"text":"hi"}` (optional style{color,width}).
 - fill: from/to (+drawing_id/style); box/line/platter/circle(center+radius)/arc(center+radius+start_degrees+end_degrees) valid.
-- still no validated payload: move (all x/y/at/from-to/points/strings variants invalid), hotkey (key/name/character/text/modifier variants invalid), canvas (name/title/action variants invalid), polyline variants invalid.
+- still no validated JSON payload: move, hotkey, canvas, polyline.
+
+## Full command grammar from the app binary (coverage map)
+
+Strings in `Skydive.app/Contents/MacOS/Skydive` (26.1214.1002552) expose the app's
+text-command grammar and error constraints. Use this as the checklist for the
+remaining unvalidated JSON payloads:
+
+- move: text `move X,Y [SPEED]` / `moveX,Y`; two finite coords inside the picture,
+  `+`/`-` for relative offsets; speed finite ≥ 1 desktop pt/s; "Mouse move must end
+  within a display." JSON key shape not validated yet (fuzz tried x/y/at/from-to/points).
+- hotkey: symbolic hotkeys with names `spotlight_window`, `next_input_source`,
+  `previous_input_source`, `toggle_voice_over`, `focus_status_items`,
+  `toggle_dock_autohide`, `character_viewer`, `application_windows`,
+  `screenshot_region_to_clipboard`, `screenshot_region`, `screenshot_to_clipboard`,
+  `focus_application_window`, `decrease_contrast`, `increase_contrast`,
+  `toggle_zoom_smoothing`, `focus_next_control`, `toggle_full_keyboard_access`,
+  `focus_floating_window`, `focus_next_window`, `focus_menu_bar`, `focus_dock`,
+  `focus_toolbar`, `toggle_zoom`, `zoom_in`, `zoom_out`, `invert_screen`, `screenshot`,
+  `mission_control`, `show_desktop`, `spotlight`, `look_up_word`, `space_left`,
+  `space_right`, `help`. Requires `release` before symbolic hotkeys when keys/buttons
+  held; symbolic hotkeys must be enabled in Settings. JSON key shape not validated yet.
+- polyline: `polyline X1,Y1 X2,Y2 ... [COLOR] [stroke COLOR] [width N] [id NAME]`;
+  at least two different points; invalid -> "Invalid Skydive polyline." JSON key
+  shape not validated yet.
+- canvas: `canvas` command + bare `canvas.list`; canvases have `canvas_id`, `title`,
+  `origin`; max 32 canvases ("too_many_canvases"); drawings may be ambiguous across
+  desktop and canvas unless unique `drawing_id`. JSON key shape not validated yet.
+- confirm / review: `confirm MILLISECONDS X,Y` with positive duration and absolute
+  picture coordinates; `confirm.cancel` bare; pending review blocks other commands.
+- ink extras: tool `bg` (`bg on [COLOR]`, `bg off`), `selection` clipboard
+  (copy/cut/paste), marker actions `stroke`/`hold`/`lift`/`move`/`down`/`off`
+  (background markers require move/down/lift); "Selection does not accept color, size
+  or speed"; "Use @1 to @10000 on pens, bg or erase."
+- task system v2: `task.activate`, `task.dismiss`, `task.finish` require a task
+  session; hijacked sessions have none, so these stay wire-valid / env-error only.
+- legacy drawing verbs (`rect`/`box`/`fill`/`line`/`platter`/`circle`/`arc`/`label`):
+  JSON wire-valid (stale_context) but the local executor rejects drawing outside ink.

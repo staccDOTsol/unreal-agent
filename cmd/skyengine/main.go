@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -1198,6 +1199,13 @@ func main() {
 	if err == nil {
 		skyCfg = cfg
 	}
+	// Unified config is the single source of truth; explicit env vars still win.
+	if os.Getenv("SKY_LOG") == "" && strings.TrimSpace(skyCfg.Skydive.Log) != "" {
+		logPath = skyCfg.Skydive.Log
+	}
+	if os.Getenv("SKY_DC_LOG") == "" && strings.TrimSpace(skyCfg.Skydive.DCLog) != "" {
+		dcPath = skyCfg.Skydive.DCLog
+	}
 	if skyCfg.Preflight.Auto {
 		preflight.RefreshAsync(skyHome, false)
 	}
@@ -1251,11 +1259,8 @@ func readVariantIndex() int {
 		fmt.Sscanf(strings.TrimSpace(v), "%d", &n)
 		return n % 200
 	}
-	if skyCfg.Skydive.Variant > 0 {
-		return skyCfg.Skydive.Variant
-	}
-	// Pinned to variant 130 (session.created matching the app's state revision +
-	// history window) so reconnects/reopens never fall off the protocol.
+	// Explicit scan flag wins over the pinned config variant so SKY_VARIANT_SCAN=1
+	// actually scans even though the unified config defaults to variant 130.
 	if os.Getenv("SKY_VARIANT_SCAN") == "1" {
 		attemptMu.Lock()
 		defer attemptMu.Unlock()
@@ -1264,6 +1269,11 @@ func readVariantIndex() int {
 		fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &n)
 		_ = os.WriteFile("/tmp/sky_variant_idx", []byte(fmt.Sprintf("%d\n", n+1)), 0o666)
 		return n % 200
+	}
+	// Pinned to variant 130 (session.created matching the app's state revision +
+	// history window) so reconnects/reopens never fall off the protocol.
+	if skyCfg.Skydive.Variant > 0 {
+		return skyCfg.Skydive.Variant
 	}
 	return 130
 }
@@ -2208,11 +2218,49 @@ func wavRMS(wav []byte) int {
 	return int(sum / count)
 }
 
-func whisperWav(wav string) string {
-	model := os.Getenv("SKY_WHISPER_MODEL")
-	if model == "" {
-		model = "/Users/stacc/fullstacc-factory/models/ggml-large-v3-turbo-q5_0.bin"
+// whisperModelCandidates returns the STT model search order: explicit env,
+// unified config whisper_model, then local models (large-v3-turbo first, with
+// smaller fallbacks for Macs that only have one downloaded). Leading "~/" is
+// resolved against the engine user's home.
+func whisperModelCandidates() []string {
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if strings.HasPrefix(p, "~/") {
+			p = filepath.Join(skyHome, strings.TrimPrefix(p, "~/"))
+		}
+		out = append(out, p)
 	}
+	add(os.Getenv("SKY_WHISPER_MODEL"))
+	add(skyCfg.WhisperModel)
+	home := skyHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	for _, name := range []string{"ggml-large-v3-turbo-q5_0.bin", "ggml-small.en.bin", "ggml-base.en.bin"} {
+		add(filepath.Join(home, "fullstacc-factory", "models", name))
+	}
+	return out
+}
+
+func whisperModelPath() string {
+	candidates := whisperModelCandidates()
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return "/Users/stacc/fullstacc-factory/models/ggml-large-v3-turbo-q5_0.bin"
+}
+
+func whisperWav(wav string) string {
+	model := whisperModelPath()
 	dir, err := os.MkdirTemp("", "sky-whisper-")
 	if err != nil {
 		return ""

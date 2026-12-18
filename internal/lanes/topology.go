@@ -295,6 +295,29 @@ func (manager *Manager) RouteTurn(ctx context.Context, prompt, display string, q
 	return manager.Turn(ctx, lane.ID, prompt), nil
 }
 
+// StartRoutedTurn picks the lane for one turn and runs it asynchronously like
+// BroadcastAsync, but holds the writer lock for the whole turn for mutating
+// ops (click/insert/plan). This is what POST /api/turn uses so the documented
+// writer lock is actually enforced on the HTTP path.
+func (manager *Manager) StartRoutedTurn(prompt, display string, quadrant int, x, y *int, op string) (Lane, error) {
+	lane, err := manager.PickTurn(display, quadrant, x, y)
+	if err != nil {
+		return Lane{}, err
+	}
+	if op == "" {
+		op = "look"
+	}
+	mutating := op == "click" || op == "insert" || op == "plan"
+	go func() {
+		if mutating {
+			manager.writerMu.Lock()
+			defer manager.writerMu.Unlock()
+		}
+		manager.Turn(context.Background(), lane.ID, prompt)
+	}()
+	return lane, nil
+}
+
 // PruneResources frees bounded resources: closed screen frames and old command
 // snapshots. Called on schedule by the governor and on Sync.
 func (manager *Manager) PruneResources() map[string]any {
