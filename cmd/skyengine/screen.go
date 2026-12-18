@@ -20,7 +20,53 @@ var (
 	h264AUHasSPS bool
 	h264FU       []byte // in-progress FU-A NAL
 	h264Frames   int
+	screenFeed   chan []byte
 )
+
+// startScreenDecoderLocked launches a persistent ffmpeg decoder that turns
+// the live H.264 stream into /tmp/sky_cu_live.png (last frame wins).
+func startScreenDecoderLocked() {
+	if screenFeed != nil {
+		return
+	}
+	feed := make(chan []byte, 256)
+	screenFeed = feed
+	go func() {
+		cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-f", "h264", "-i", "pipe:0", "-vf", "fps=3,scale=1600:-2", "-update", "1", "/tmp/sky_cu_live.png")
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			h264Mu.Lock()
+			if screenFeed == feed {
+				screenFeed = nil
+			}
+			h264Mu.Unlock()
+			return
+		}
+		if err := cmd.Start(); err != nil {
+			h264Mu.Lock()
+			if screenFeed == feed {
+				screenFeed = nil
+			}
+			h264Mu.Unlock()
+			return
+		}
+		for b := range feed {
+			if _, werr := stdin.Write(b); werr != nil {
+				break
+			}
+		}
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		h264Mu.Lock()
+		if screenFeed == feed {
+			screenFeed = nil
+		}
+		h264Mu.Unlock()
+	}()
+}
 
 func h264OnRTP(payload []byte, marker bool) {
 	if len(payload) == 0 {
@@ -88,10 +134,25 @@ func h264OnRTP(payload []byte, marker bool) {
 		if h264AUHasSPS {
 			h264GOP = h264GOP[:0]
 		}
+		auCopy := append([]byte(nil), h264AU...)
 		h264GOP = append(h264GOP, h264AU...)
 		h264AU = h264AU[:0]
 		h264AUHasSPS = false
 		h264Frames++
+		if screenFeed == nil {
+			startScreenDecoderLocked()
+			if screenFeed != nil && len(h264GOP) > 0 && len(h264GOP) < 4<<20 {
+				select {
+				case screenFeed <- append([]byte(nil), h264GOP...):
+				default:
+				}
+			}
+		} else {
+			select {
+			case screenFeed <- auCopy:
+			default:
+			}
+		}
 		// Cap memory (~24MB = >100s at typical bitrate); trim at a start code.
 		if len(h264GOP) > 24<<20 {
 			drop := len(h264GOP) - 12<<20
@@ -109,6 +170,14 @@ func h264OnRTP(payload []byte, marker bool) {
 // screenFrameFromVideo decodes the latest frame in the buffered H.264 GOP to
 // path. Returns true on success.
 func screenFrameFromVideo(path string) bool {
+	// fast path: persistent live decoder keeps /tmp/sky_cu_live.png fresh
+	if st, err := os.Stat("/tmp/sky_cu_live.png"); err == nil && st.Size() > 1000 && time.Since(st.ModTime()) < 4*time.Second {
+		if data, rerr := os.ReadFile("/tmp/sky_cu_live.png"); rerr == nil && len(data) > 1000 {
+			if os.WriteFile(path, data, 0o644) == nil {
+				return true
+			}
+		}
+	}
 	h264Mu.Lock()
 	buf := append([]byte(nil), h264GOP...)
 	h264Mu.Unlock()

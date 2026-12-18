@@ -340,7 +340,7 @@ func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bo
 	if maxSteps <= 0 {
 		maxSteps = 3
 	}
-	deadline := time.Now().Add(28 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	picW, picH := pictureSize()
 	system := fmt.Sprintf(`You are a computer-use agent driving a Mac through tool calls on a %dx%d picture coordinate space.
 Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> tokens. Never output anything except the JSON object. Available tools:
@@ -360,7 +360,7 @@ Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> 
 {"tool":"canvas","canvas_id":"<id>","title":"<title>","origin":[<x>,<y>]}
 {"tool":"done","answer":"<short final reply to the user>"}
 Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.
-You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotlight"}, then {"tool":"type","text":"<app name>"}, then {"tool":"press","key":"return"}. Never claim you cannot control the computer or apps.`, picW, picH)
+You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotlight"}, then {"tool":"type","text":"<app name>"}, then {"tool":"press","key":"return"}. To run a shell command: open Terminal that way, then {"tool":"type","text":"<command>"}, then {"tool":"press","key":"return"}. Never claim you cannot control the computer or apps. Only output the JSON object for the NEXT single action; finish with {"tool":"done","answer":"<short result>"}.`, picW, picH)
 	history := []string{}
 	var finalAnswers []string
 	lastTool := ""

@@ -1921,23 +1921,6 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d", obs.App, len(obs.Items)))
 		}
 	}
-	// Deterministic "make me a hello world app": build a tiny native macOS
-	// app bundle on the Desktop with osacompile and open it.
-	if answer == "" && dc != nil {
-		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
-		hwRE := regexp.MustCompile(`\b(?:make|build|create)\b.*\bhello[ ,]?world\b`)
-		if hwRE.MatchString(low) {
-			script := `mkdir -p "$HOME/Desktop" && osacompile -o "$HOME/Desktop/HelloWorld.app" -e 'display dialog "Hello, world!" buttons {"OK"} default button "OK" with title "Hello World"'`
-			if err := exec.Command("su", "stacc", "-c", script).Run(); err == nil {
-				_ = exec.Command("su", "stacc", "-c", `open "$HOME/Desktop/HelloWorld.app"`).Run()
-				answer = "Built HelloWorld on your Desktop and opened it."
-				appendLog(dcPath, "hello_world_app: ok")
-			} else {
-				logf(`{"hello_world_app_error":%q}`, err.Error())
-				answer = "Sorry, I couldn't build that app."
-			}
-		}
-	}
 	// Deterministic "open/launch <app>": resolve against installed apps and
 	// launch directly so voice commands like "just open textedit" are instant
 	// and never depend on STT/LLM wording.
@@ -2074,7 +2057,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		// Agentic computer-use loop only for imperative / screen-directed
 		// requests. Plain questions (maths, fun facts, trivia) are answered
 		// directly by the model so they always get a real reply fast.
-		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|put on|turn on|switch to|minimize|maximize|select|focus|literally|do it|go ahead|use the tool|computer use|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
+		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|put on|turn on|switch to|minimize|maximize|select|focus|make|build|create|run|execute|install|compile|edit|delete|rename|save|literally|do it|go ahead|use the tool|computer use|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
 		wantAgent = actionRE.MatchString(lowPrompt)
 		if strings.HasPrefix(lowPrompt, "/agent ") {
 			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
@@ -2321,7 +2304,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
 		if wantAgent {
-			ans, summary := runComputerUse(agentPrompt, sendScan, 4)
+			ans, summary := runComputerUse(agentPrompt, sendScan, 8)
 			appendLog(dcPath, "agent: "+summary)
 			if strings.TrimSpace(ans) == "" {
 				// fallback to deterministic tool router if the model failed
