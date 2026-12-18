@@ -3185,22 +3185,19 @@ func micLoop() {
 			micMu.Unlock()
 			continue
 		}
-		if micBusy {
-			// keep buffering user speech during a turn; handled when idle
-			if speechOn {
-				speechOn = false
-				speechPackets = nil
-				speechSilentTicks = 0
+		if len(pendingSpeech) >= 15 && !micBusy {
+			if ttsBusy || time.Now().Before(ttsUntil) {
+				// A previous turn's reply is still being spoken; keep the queued
+				// follow-up until TTS finishes instead of colliding with it.
+				micMu.Unlock()
+				continue
 			}
-			micMu.Unlock()
-			continue
-		}
-		if len(pendingSpeech) >= 15 {
 			pp := pendingSpeech
 			pm := pendingSpeechMs
 			pendingSpeech = nil
 			pendingSpeechMs = 0
 			micMu.Unlock()
+			logf(`{"pending_speech_processed":true,"pkts":%d,"ms":%d}`, len(pp), pm)
 			processUtterance(pp, pm, true)
 			continue
 		}
@@ -3255,7 +3252,7 @@ func micLoop() {
 			}
 			loudTicks = 0
 			micMu.Lock()
-			if ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) || time.Now().Before(micCooldown) || micBusy {
+			if ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) || time.Now().Before(micCooldown) {
 				micMu.Unlock()
 				continue
 			}
@@ -3302,10 +3299,19 @@ func micLoop() {
 		speechSilentTicks = 0
 		micPackets = nil
 		gen := audioGen
-		held := ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) || micBusy || gen != audioGen
+		ttsHeld := ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) || gen != audioGen
 		durMs := time.Since(speechStartedAt).Milliseconds()
+		if micBusy && !ttsHeld && len(pkts) >= 15 {
+			// The agent is still working on the previous turn. Keep this whole
+			// utterance instead of dropping it; it runs as soon as the lane is free.
+			pendingSpeech = pkts
+			pendingSpeechMs = durMs
+			micMu.Unlock()
+			logf(`{"speech_queued_busy":true,"pkts":%d,"ms":%d}`, len(pkts), durMs)
+			continue
+		}
 		micMu.Unlock()
-		if held || len(pkts) < 15 {
+		if ttsHeld || micBusy || len(pkts) < 15 {
 			continue
 		}
 		processUtterance(pkts, durMs, false)
