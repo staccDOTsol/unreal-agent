@@ -47,6 +47,19 @@ while true; do
           reconnected=1
           break
         fi
+        # Voice stopped state persists across launches; nudge Session > Start
+        # Voice if the app has not auto-connected after ~5s.
+        if [ "$i" -eq 6 ]; then
+          osascript >/dev/null 2>&1 <<'APPLESCRIPT'
+tell application "System Events"
+  tell process "Skydive"
+    if exists menu item "Start Voice" of menu 1 of menu bar item "Session" of menu bar 1 then
+      click menu item "Start Voice" of menu 1 of menu bar item "Session" of menu bar 1
+    end if
+  end tell
+end tell
+APPLESCRIPT
+        fi
       done
       stop_skydive_voice
       if [ -n "$prev" ] && [ "$prev" != "Skydive" ] && [ "$prev" != "skydive" ]; then
