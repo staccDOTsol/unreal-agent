@@ -29,6 +29,7 @@ func phoneToken() string {
 	path := filepath.Join(home, ".unreal-agent", "phone_token")
 	if data, err := os.ReadFile(path); err == nil {
 		if t := strings.TrimSpace(string(data)); len(t) >= 16 {
+			_ = os.Chmod(path, 0o644)
 			return t
 		}
 	}
@@ -36,7 +37,7 @@ func phoneToken() string {
 	_, _ = rand.Read(buf)
 	tok := hex.EncodeToString(buf)
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	_ = os.WriteFile(path, []byte(tok+"\n"), 0o600)
+	_ = os.WriteFile(path, []byte(tok+"\n"), 0o644)
 	return tok
 }
 
