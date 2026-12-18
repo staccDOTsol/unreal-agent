@@ -28,7 +28,14 @@ ok "build"
 # restart script under /tmp with the engine path expanded for this user.
 sed -e "s#/Users/stacc/#$HOME/#g" "$D/restart_engine.sh" > /tmp/restart_engine.sh
 chmod 755 /tmp/restart_engine.sh
-osascript -e 'do shell script "/tmp/restart_engine.sh" with administrator privileges' >/dev/null 2>&1
+if [ "$(id -u)" = "0" ]; then
+  bash /tmp/restart_engine.sh >/dev/null 2>&1
+elif sudo -n true 2>/dev/null; then
+  # password was entered for `sudo -v` in this terminal; reuse the timestamp
+  sudo -n bash /tmp/restart_engine.sh >/dev/null 2>&1
+else
+  osascript -e 'do shell script "/tmp/restart_engine.sh" with administrator privileges' >/dev/null 2>&1
+fi
 need 8 "engine admin API" curl -s --max-time 1 http://127.0.0.1:8599/status
 ok "engine up"
 killall Skydive SkydiveHelper 2>/dev/null; sleep 0.4
