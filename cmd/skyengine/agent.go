@@ -287,7 +287,8 @@ Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> 
 {"tool":"polyline","points":["x,y","x,y",...],"color":"red","width":6}
 {"tool":"canvas","canvas_id":"<id>","title":"<title>","origin":[<x>,<y>]}
 {"tool":"done","answer":"<short final reply to the user>"}
-Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.`, picW, picH)
+Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.
+You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotlight"}, then {"tool":"type","text":"<app name>"}, then {"tool":"press","key":"return"}. Never claim you cannot control the computer or apps.`, picW, picH)
 	history := []string{}
 	answers := []string{}
 	lastTool := ""

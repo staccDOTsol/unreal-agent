@@ -98,6 +98,7 @@ func wrapAnswer(text string, width, maxLines int) []string {
 
 var ttsUntil time.Time
 var lastAudioAt time.Time
+var audioDbgN int
 var frameMu sync.Mutex
 var knownFrameTS int64
 var knownFrameAt time.Time
@@ -120,6 +121,11 @@ var (
 	micBusy     bool
 	micCooldown time.Time
 	micStarted  bool
+	// voice-activity state for utterance segmentation (continuous mic stream)
+	speechOn          bool
+	speechPackets     [][]byte
+	speechSilentTicks int
+	speechStartedAt   time.Time
 )
 
 func nextAttempt() int { attemptMu.Lock(); attemptN++; n := attemptN; attemptMu.Unlock(); return n }
@@ -306,6 +312,14 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 	}
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		logf(`{"pc_state":%q}`, state.String())
+		if state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateDisconnected {
+			micMu.Lock()
+			micPackets = nil
+			speechOn = false
+			speechPackets = nil
+			speechSilentTicks = 0
+			micMu.Unlock()
+		}
 	})
 	var negotiatedDC *webrtc.DataChannel
 	{
@@ -783,6 +797,14 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 					logf(`{"video_pkt":%d,"ts":%d,"seq":%d,"marker":%v,"ext":%q,"attrs":%q,"payload":%q,"extflag":%v,"wallms":%d}`, n, pkt.Timestamp, pkt.SequenceNumber, pkt.Marker, extHex, fmt.Sprintf("%v", attrs), payloadPrefix, pkt.Header.Extension, time.Now().UnixMilli()+2208988800000)
 				}
 				if isAudio && pkt != nil && len(pkt.Payload) > 0 {
+					audioDbgN++
+					if audioDbgN <= 12 {
+						extHex := ""
+						for _, eid := range pkt.GetExtensionIDs() {
+							extHex += fmt.Sprintf("%d:%s,", eid, hex.EncodeToString(pkt.GetExtension(eid)))
+						}
+						logf(`{"audio_pkt":%d,"seq":%d,"ts":%d,"mk":%v,"extflag":%v,"ext":%q,"payload_len":%d}`, audioDbgN, pkt.SequenceNumber, pkt.Timestamp, pkt.Marker, pkt.Header.Extension, extHex, len(pkt.Payload))
+					}
 					micMu.Lock()
 					// Always buffer recent speech (including while a turn is busy or
 					// briefly cooling down); only skip our own TTS echo tail.
@@ -792,6 +814,9 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 						micPackets = append(micPackets, cp)
 						if len(micPackets) > 250 {
 							micPackets = micPackets[len(micPackets)-250:]
+						}
+						if speechOn && len(speechPackets) < 700 {
+							speechPackets = append(speechPackets, cp)
 						}
 					}
 					micMu.Unlock()
@@ -854,7 +879,7 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "srd error", 500)
 		return
 	}
-	if tr, terr := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}, "audio", "divebar"); terr == nil {
+	if tr, terr := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}, "audio", "skydive"); terr == nil {
 		audioTrack = tr
 		_, _ = pc.AddTrack(tr)
 	}
@@ -1279,6 +1304,7 @@ func readVariantIndex() int {
 }
 
 func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
+	t0 := time.Now()
 	if err := exec.Command("say", "-v", "Samantha", "-o", "/tmp/sky_tts.aiff", text).Run(); err != nil {
 		logf(`{"tts_say_error":%q}`, err.Error())
 		return
@@ -1301,7 +1327,8 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 			audioPkts++
 		}
 	}
-	ttsUntil = time.Now().Add(time.Duration(audioPkts)*20*time.Millisecond + 650*time.Millisecond)
+	ttsUntil = time.Now().Add(time.Duration(audioPkts)*20*time.Millisecond + 250*time.Millisecond)
+	logf(`{"tts_start":true,"synth_ms":%d,"packets":%d,"text":%q}`, time.Since(t0).Milliseconds(), audioPkts, text)
 	sent := 0
 	for _, pkt := range packets {
 		if len(pkt) == 0 || bytes.HasPrefix(pkt, []byte("OpusHead")) || bytes.HasPrefix(pkt, []byte("OpusTags")) {
@@ -1314,7 +1341,7 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		sent++
 		time.Sleep(20 * time.Millisecond)
 	}
-	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 650*time.Millisecond)
+	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 250*time.Millisecond)
 	logf(`{"tts_sent":%d,"text":%q}`, sent, text)
 }
 
@@ -1788,7 +1815,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		micMu.Lock()
 		micBusy = false
 		micPackets = nil
-		micCooldown = time.Now().Add(2500 * time.Millisecond)
+		micCooldown = time.Now().Add(400 * time.Millisecond)
 		micMu.Unlock()
 	}()
 	suiteMu.Lock()
@@ -1796,6 +1823,78 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	forcedAnswer = ""
 	suiteMu.Unlock()
 	tools, toolAnswer := planTools(prompt)
+	// Deterministic "open/launch <app>": resolve against installed apps and
+	// launch directly so voice commands like "just open textedit" are instant
+	// and never depend on STT/LLM wording.
+	if answer == "" && dc != nil {
+		low := strings.ToLower(strings.TrimSpace(prompt))
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just "}
+		for _, f := range fillers {
+			for strings.HasPrefix(low, f) {
+				low = strings.TrimSpace(strings.TrimPrefix(low, f))
+			}
+		}
+		low = strings.TrimRight(low, ".!? ")
+		for _, suf := range []string{" please", " for me", " now"} {
+			low = strings.TrimSuffix(low, suf)
+		}
+		openRE := regexp.MustCompile(`^(?:open|launch|start|focus|bring up|pull up)\s+(?:up\s+)?(?:the\s+)?(.+)$`)
+		if m := openRE.FindStringSubmatch(low); len(m) == 2 {
+			target := strings.TrimSpace(m[1])
+			for _, junk := range []string{"app ", "application "} {
+				target = strings.TrimSpace(strings.TrimPrefix(target, junk))
+			}
+			for _, junk := range []string{" app", " application"} {
+				target = strings.TrimSpace(strings.TrimSuffix(target, junk))
+			}
+			if target != "" && len(strings.Fields(target)) <= 3 {
+				if appName, _, _, ok := resolveAppTarget(target, 0, 0); ok {
+					if err := exec.Command("open", "-a", appName).Run(); err == nil {
+						answer = "Opened " + appName + "."
+						appendLog(dcPath, "open_resolver: "+appName)
+					}
+				}
+			}
+		}
+	}
+	// Deterministic "close/quit <app>": resolve against installed/running apps
+	// and quit gracefully (AppleScript, killall fallback). STT may mishear
+	// "Claude" as "closed"; the app-name fuzzy matcher handles that.
+	if answer == "" && dc != nil {
+		low := strings.ToLower(strings.TrimSpace(prompt))
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just "}
+		for _, f := range fillers {
+			for strings.HasPrefix(low, f) {
+				low = strings.TrimSpace(strings.TrimPrefix(low, f))
+			}
+		}
+		low = strings.TrimRight(low, ".!? ")
+		for _, suf := range []string{" please", " for me", " now"} {
+			low = strings.TrimSuffix(low, suf)
+		}
+		closeRE := regexp.MustCompile(`^(?:close|quit|exit|kill|shut down|shut|stop)\s+(?:down\s+)?(?:the\s+)?(.+)$`)
+		if m := closeRE.FindStringSubmatch(low); len(m) == 2 {
+			target := strings.TrimSpace(m[1])
+			for _, junk := range []string{"app ", "application "} {
+				target = strings.TrimSpace(strings.TrimPrefix(target, junk))
+			}
+			for _, junk := range []string{" app", " application"} {
+				target = strings.TrimSpace(strings.TrimSuffix(target, junk))
+			}
+			if target != "" && len(strings.Fields(target)) <= 3 {
+				if appName, _, _, ok := resolveAppTarget(target, 0, 0); ok {
+					if appName != "Skydive" && appName != "skyengine" {
+						err := exec.Command("osascript", "-e", fmt.Sprintf(`tell application %q to quit`, appName)).Run()
+						if err != nil {
+							_ = exec.Command("killall", appName).Run()
+						}
+						answer = "Closed " + appName + "."
+						appendLog(dcPath, "close_resolver: "+appName)
+					}
+				}
+			}
+		}
+	}
 	// Agentic computer use by default: every live prompt goes through the
 	// model-driven observe -> decide -> act loop (unless an answer was forced
 	// by the UAT harness, or SKY_AGENT_OFF=1).
@@ -1806,7 +1905,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		// Agentic computer-use loop only for imperative / screen-directed
 		// requests. Plain questions (maths, fun facts, trivia) are answered
 		// directly by the model so they always get a real reply fast.
-		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open the|launch|select|focus|literally|do it|go ahead|use the tool|computer use|anything|anywhere|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
+		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|switch to|minimize|maximize|select|focus|literally|do it|go ahead|use the tool|computer use|anything|anywhere|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
 		wantAgent = actionRE.MatchString(lowPrompt)
 		if strings.HasPrefix(lowPrompt, "/agent ") {
 			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
@@ -1820,7 +1919,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	if answer == "" && !wantAgent {
 		// near-realtime voice path: local 9B (fast) -> gateway -> Cairn -> divebar
-		if ca, err := llmChat("You are divebar, a concise voice assistant. Answer naturally in 1-3 short sentences, no markdown, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
+		if ca, err := llmChat("You are divebar, a concise voice assistant with full control of this Mac. You can open and close apps, click, type, press keys, draw ink on screen, and run the computer-use loop whenever asked. Never claim you cannot control desktop apps or the computer. Answer naturally in 1-3 short sentences, no markdown, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
 			ca = cleanAnswer(ca)
 			if ca != "" && !strings.Contains(ca, "DSML") && !strings.Contains(ca, "<｜") {
 				answer = ca
@@ -2271,7 +2370,7 @@ func whisperWav(wav string) string {
 		return ""
 	}
 	outPrefix := dir + "/out"
-	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np", "-t", "8", "-oj", "-of", outPrefix)
+	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np", "-t", "8", "-ojf", "-of", outPrefix)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
@@ -2289,12 +2388,45 @@ func whisperWav(wav string) string {
 			NoSpeechProb float64 `json:"no_speech_prob"`
 			AvgLogProb   float64 `json:"avg_logprob"`
 		} `json:"segments"`
+		// whisper.cpp 1.9.x -ojf writes {"transcription":[...tokens]} instead
+		// of the older top-level text/segments schema.
+		Transcription []struct {
+			Text   string `json:"text"`
+			Tokens []struct {
+				Text string  `json:"text"`
+				P    float64 `json:"p"`
+			} `json:"tokens"`
+		} `json:"transcription"`
 	}
 	if json.Unmarshal(data, &parsed) != nil {
 		return ""
 	}
 	if len(parsed.Segments) == 0 {
-		return ""
+		var text strings.Builder
+		probSum, probN := 0.0, 0
+		for _, tr := range parsed.Transcription {
+			text.WriteString(tr.Text)
+			for _, tok := range tr.Tokens {
+				t := strings.TrimSpace(tok.Text)
+				if t == "" || strings.HasPrefix(t, "<|") || strings.HasPrefix(t, "[_") {
+					continue
+				}
+				probSum += tok.P
+				probN++
+			}
+		}
+		out := strings.TrimSpace(text.String())
+		if out == "" {
+			return ""
+		}
+		if probN > 0 {
+			avgP := probSum / float64(probN)
+			if avgP < 0.30 {
+				logf(`{"stt_noise":%q,"avg_p":%.2f}`, out, avgP)
+				return ""
+			}
+		}
+		return out
 	}
 	maxNoSpeech := 0.0
 	sumLog, n := 0.0, 0
@@ -2321,61 +2453,167 @@ func whisperWav(wav string) string {
 	return strings.TrimSpace(text)
 }
 
+const vadSpeechRMS = 70
+
+// vadRMS decodes the trailing ~500ms of mic Opus packets with no dynamics
+// processing and returns the raw RMS, used to detect speech vs ambient noise
+// on the app's continuous mic stream.
+func vadRMS(pkts [][]byte) (int, error) {
+	if len(pkts) > 25 {
+		pkts = pkts[len(pkts)-25:]
+	}
+	ogg := buildOggOpus(pkts)
+	dir, err := os.MkdirTemp("", "sky-vad-")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(dir)
+	oggPath := dir + "/in.opus"
+	wavPath := dir + "/out.wav"
+	if err := os.WriteFile(oggPath, ogg, 0o600); err != nil {
+		return 0, err
+	}
+	if out, err := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "highpass=f=120,lowpass=f=4500", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath).CombinedOutput(); err != nil {
+		return 0, fmt.Errorf("ffmpeg vad: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	wav, err := os.ReadFile(wavPath)
+	if err != nil {
+		return 0, err
+	}
+	return wavRMS(wav), nil
+}
+
+// micLoop segments the app's continuous mic stream into utterances using
+// short raw-energy windows: speech onset opens an utterance, ~500ms of
+// silence closes it, and the whole utterance goes to whisper in one piece
+// (instead of cutting the stream at fixed 2.4s boundaries, which chopped
+// words in half and produced punctuation-only transcripts).
 func micLoop() {
+	idleTicks := 0
 	for {
-		time.Sleep(350 * time.Millisecond)
+		time.Sleep(220 * time.Millisecond)
 		micMu.Lock()
 		if time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) {
 			// drop our own TTS/echo tail
 			micPackets = nil
+			speechOn = false
+			speechPackets = nil
+			speechSilentTicks = 0
 			micMu.Unlock()
 			continue
 		}
 		if micBusy {
 			// keep buffering user speech during a turn; handled when idle
+			if speechOn {
+				speechOn = false
+				speechPackets = nil
+				speechSilentTicks = 0
+			}
 			micMu.Unlock()
 			continue
 		}
-		if len(micPackets) < 20 {
+		if len(micPackets) < 8 {
 			micMu.Unlock()
 			continue
 		}
-		// end-of-speech detection: wait for a ~500ms pause so the whole
-		// utterance is transcribed (or force after ~4.5s of continuous audio)
-		if time.Since(lastAudioAt) < 380*time.Millisecond && len(micPackets) < 225 {
+		window := append([][]byte(nil), micPackets...)
+		if len(window) > 25 {
+			window = window[len(window)-25:]
+		}
+		wasSpeech := speechOn
+		micMu.Unlock()
+
+		rms, err := vadRMS(window)
+		if err != nil {
+			logf(`{"vad_error":%q}`, err.Error())
+			continue
+		}
+		speak := rms >= vadSpeechRMS
+
+		if !wasSpeech {
+			if !speak {
+				idleTicks++
+				if rms > 18 {
+					logf(`{"vad_lvl":true,"rms":%d}`, rms)
+				}
+				if idleTicks%40 == 0 {
+					logf(`{"vad_idle":true,"rms":%d}`, rms)
+				}
+				micMu.Lock()
+				if !speechOn && len(micPackets) > 50 {
+					micPackets = micPackets[len(micPackets)-50:]
+				}
+				micMu.Unlock()
+				continue
+			}
+			micMu.Lock()
+			if time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) || micBusy {
+				micMu.Unlock()
+				continue
+			}
+			speechOn = true
+			speechSilentTicks = 0
+			speechStartedAt = time.Now()
+			// Start from the whole measured window (covers speech onset that
+			// happened before this tick, plus harmless leading silence).
+			speechPackets = append([][]byte(nil), window...)
+			micMu.Unlock()
+			logf(`{"vad_start":true,"rms":%d}`, rms)
+			continue
+		}
+
+		if speak {
+			micMu.Lock()
+			speechSilentTicks = 0
 			micMu.Unlock()
 			continue
 		}
-		pkts := append([][]byte(nil), micPackets...)
+
+		micMu.Lock()
+		speechSilentTicks++
+		silent := speechSilentTicks
+		if silent < 2 {
+			micMu.Unlock()
+			continue // wait ~500ms of silence so trailing words aren't clipped
+		}
+		if !speechOn {
+			micMu.Unlock()
+			continue
+		}
+		pkts := append([][]byte(nil), speechPackets...)
+		speechOn = false
+		speechPackets = nil
+		speechSilentTicks = 0
+		micPackets = nil
 		gen := audioGen
 		dc := currentDC
-		micPackets = nil
+		held := time.Now().Before(ttsUntil) || micBusy || gen != audioGen
+		durMs := time.Since(speechStartedAt).Milliseconds()
 		micMu.Unlock()
-		if len(pkts) > 220 {
-			pkts = pkts[len(pkts)-220:]
+		if held || len(pkts) < 15 {
+			continue
 		}
+		// drop trailing silence packets (last ~2 ticks = 50 packets max)
+		if len(pkts) > 600 {
+			pkts = pkts[len(pkts)-600:]
+		}
+		logf(`{"vad_end":true,"pkts":%d,"ms":%d}`, len(pkts), durMs)
 		ogg := buildOggOpus(pkts)
 		wav, err := decodeOggToWav(ogg)
 		if err != nil {
+			logf(`{"mic_decode_error":%q,"pkts":%d}`, err.Error(), len(pkts))
 			continue
 		}
-		rms := wavRMS([]byte(wav))
-		if rms < 520 {
-			continue
-		}
-		time.Sleep(250 * time.Millisecond)
+		rms = wavRMS([]byte(wav))
+		t0 := time.Now()
 		text := strings.TrimSpace(whisperWav(wav))
-		words := len(strings.Fields(text))
+		sttMs := time.Since(t0).Milliseconds()
 		if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
+			logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
 			continue
 		}
-		// ambient / TTS-residue filter: quiet short fragments are noise
-		if words < 2 && rms < 650 {
-			logf(`{"stt_dropped":%q,"rms":%d,"why":"short_quiet"}`, text, rms)
-			continue
-		}
-		if rms < 750 && words < 4 {
-			logf(`{"stt_dropped":%q,"rms":%d,"why":"noise"}`, text, rms)
+		if !regexp.MustCompile(`[A-Za-z0-9]`).MatchString(text) {
+			logf(`{"stt_dropped":%q,"rms":%d,"why":"punct","pkts":%d}`, text, rms, len(pkts))
 			continue
 		}
 		micMu.Lock()
@@ -2386,7 +2624,7 @@ func micLoop() {
 		micBusy = true
 		micCooldown = time.Now().Add(400 * time.Millisecond)
 		micMu.Unlock()
-		logf(`{"stt":%q,"rms":%d}`, text, rms)
+		logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d}`, text, rms, sttMs, len(pkts))
 		micBusy = false
 		handlePrompt(text, dc)
 	}
@@ -2458,12 +2696,37 @@ func resolveAppTarget(target string, picW, picH int) (string, int, int, bool) {
 			}
 		}
 	}
+	// common STT confusions for app names ("close Claude" -> "closed cloud")
+	aliases := map[string]string{
+		"closed": "claude", "cloud": "claude", "claud": "claude", "clawed": "claude", "clot": "claude",
+		"chat gpt": "chatgpt", "chatgbt": "chatgpt", "chad gpt": "chatgpt",
+		"code x": "codex", "kodex": "codex",
+		"vs code": "visual studio code", "vscode": "visual studio code",
+		"text edit": "textedit", "texted it": "textedit", "text at": "textedit",
+		"whats app": "whatsapp", "spot if i": "spotify",
+		"discord": "discord", "discord app": "discord",
+	}
+	tlRaw := strings.ToLower(strings.TrimSpace(target))
+	for from, to := range aliases {
+		if tlRaw == from || strings.HasPrefix(tlRaw, from+" ") || strings.HasSuffix(tlRaw, " "+from) {
+			tlRaw = strings.ReplaceAll(tlRaw, from, to)
+		}
+	}
+	words = strings.Fields(tlRaw)
+	norm := func(s string) string {
+		s = strings.ToLower(s)
+		s = strings.NewReplacer(" ", "", "-", "", "_", "").Replace(s)
+		return s
+	}
 	bestName := ""
 	bestDist := 99
-	tl := strings.ToLower(target)
+	tl := strings.ToLower(tlRaw)
+	tln := norm(tlRaw)
+	joined := norm(strings.Join(words, ""))
 	for _, app := range apps {
 		al := strings.ToLower(app)
-		if strings.Contains(tl, al) && len(al) >= 3 {
+		aln := norm(app)
+		if (strings.Contains(tl, al) || strings.Contains(tln, aln) || strings.Contains(joined, aln)) && len(aln) >= 3 {
 			bestName = app
 			break
 		}
@@ -2475,6 +2738,14 @@ func resolveAppTarget(target string, picW, picH int) (string, int, int, bool) {
 			if d <= 2 && d < bestDist {
 				bestDist = d
 				bestName = app
+			}
+			// multi-word app names (e.g. "visual studio code"): compare
+			// against the joined target words too
+			if len(words) >= 2 {
+				if dj := levenshtein(joined, aln); dj <= 2 && dj < bestDist {
+					bestDist = dj
+					bestName = app
+				}
 			}
 		}
 	}
