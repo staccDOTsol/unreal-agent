@@ -57,11 +57,21 @@ final class ChatModel: ObservableObject {
         }
         #endif
         Task { await checkHealth() }
+        startHealthLoop()
+    }
+
+    private var healthTimer: Timer?
+    private func startHealthLoop() {
+        healthTimer?.invalidate()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { await self?.checkHealth() }
+        }
     }
 
     func checkHealth() async {
         let ok = await api.health()
         connected = ok
+        if ok { baseURL = api.baseURL }
         status = ok ? "Ready · Tap mic or just talk" : "Mac unreachable at \(api.baseURL)"
     }
 

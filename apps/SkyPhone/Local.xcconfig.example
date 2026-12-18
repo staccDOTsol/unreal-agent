@@ -1,3 +1,4 @@
 // Copy to Local.xcconfig (gitignored) and fill in your Mac's Tailscale phone server.
 SKY_PHONE_URL = http:/$()/100.108.126.3:8799
 SKY_PHONE_TOKEN = replace-with-phone_token
+SKY_PHONE_FALLBACK_URL = http:/$()/192.168.2.15:8799

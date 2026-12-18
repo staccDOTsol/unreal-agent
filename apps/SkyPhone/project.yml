@@ -40,4 +40,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         SkyPhoneURL: $(SKY_PHONE_URL)
+        SkyPhoneFallbackURL: $(SKY_PHONE_FALLBACK_URL)
         SkyPhoneToken: $(SKY_PHONE_TOKEN)
+        UIBackgroundModes:
+          - audio

@@ -32,9 +32,13 @@ final class VoiceEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var lastLevelDispatch = Date.distantPast
 
     func start() throws {
+        if running && engine.isRunning { return }
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+        // .mixWithOthers keeps the audio session alive alongside other apps,
+        // and UIBackgroundModes=audio keeps mic+TTS running when backgrounded.
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
         try session.setActive(true)
+        installObservers()
         let input = engine.inputNode
         #if targetEnvironment(simulator)
         // Simulator VoiceProcessingIO deadlocks on audio session init; run
@@ -53,6 +57,48 @@ final class VoiceEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         try engine.start()
         running = true
         isListening = true
+    }
+
+    private func installObservers() {
+        let nc = NotificationCenter.default
+        nc.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
+        nc.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
+        nc.removeObserver(self, name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleInterruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleRouteChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleMediaReset(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+    }
+
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .ended {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.running = false
+                try? self.start()
+            }
+        }
+    }
+
+    @objc private func handleRouteChange(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable {
+            Task { @MainActor [weak self] in
+                guard let self, self.running else { return }
+                self.isSpeaking = false
+                self.stateQueue.async { self.speakingFlag = false }
+            }
+        }
+    }
+
+    @objc private func handleMediaReset(_ note: Notification) {
+        Task { @MainActor [weak self] in
+            guard let self, self.running else { return }
+            self.running = false
+            try? self.start()
+        }
     }
 
     func stop() {

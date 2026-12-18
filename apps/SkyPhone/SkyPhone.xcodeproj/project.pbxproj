@@ -24,7 +24,7 @@
 		C3AC8AA21F8ED31F7F863147 /* TasksView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TasksView.swift; sourceTree = "<group>"; };
 		E0980064A84A3F8CC5203C44 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		E53E39E288F2D41BB630C780 /* SkyPhone.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SkyPhone.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		"TEMP_83B9FC74-26A5-42BD-8A4B-8E68F6FDA23F" /* Local.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig; sourceTree = "<group>"; };
+		"TEMP_314BE99C-4B3E-4D1D-9B72-F216FFE6892A" /* Local.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -58,10 +58,10 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		"TEMP_F423E2EE-3793-47F6-B13F-A38D2F6A1CDB" /* SkyPhone */ = {
+		"TEMP_C59EFDFE-1830-44FF-AD96-2423CF39AB28" /* SkyPhone */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_83B9FC74-26A5-42BD-8A4B-8E68F6FDA23F" /* Local.xcconfig */,
+				"TEMP_314BE99C-4B3E-4D1D-9B72-F216FFE6892A" /* Local.xcconfig */,
 			);
 			path = SkyPhone;
 			sourceTree = "<group>";
@@ -138,7 +138,7 @@
 /* Begin XCBuildConfiguration section */
 		010D2B13F6D195C4BF6ABFAA /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_83B9FC74-26A5-42BD-8A4B-8E68F6FDA23F" /* Local.xcconfig */;
+			baseConfigurationReference = "TEMP_314BE99C-4B3E-4D1D-9B72-F216FFE6892A" /* Local.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -195,7 +195,7 @@
 		};
 		1A89B210B873CAB08990C0E5 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_83B9FC74-26A5-42BD-8A4B-8E68F6FDA23F" /* Local.xcconfig */;
+			baseConfigurationReference = "TEMP_314BE99C-4B3E-4D1D-9B72-F216FFE6892A" /* Local.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

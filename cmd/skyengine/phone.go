@@ -144,11 +144,9 @@ func startPhoneServer() {
 	token := phoneToken()
 	listen := strings.TrimSpace(os.Getenv("SKY_PHONE_LISTEN"))
 	if listen == "" {
-		if ip := tailscaleIPv4(); ip != "" {
-			listen = net.JoinHostPort(ip, "8799")
-		} else {
-			listen = "127.0.0.1:8799"
-		}
+		// Bind all interfaces: reachable over Tailscale AND local Wi-Fi/LAN
+		// (SkyPhone falls back to the LAN URL when Tailscale VPN is off).
+		listen = "0.0.0.0:8799"
 	}
 	mux := http.NewServeMux()
 	auth := func(r *http.Request) bool {
@@ -250,7 +248,15 @@ func startPhoneServer() {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(data)
 	})
-	srv := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(remote); err == nil {
+			remote = host
+		}
+		logf(`{"phone_req":true,"remote":%q,"method":%q,"path":%q}`, remote, r.Method, r.URL.Path)
+		mux.ServeHTTP(w, r)
+	})
+	srv := &http.Server{Addr: listen, Handler: logged, ReadHeaderTimeout: 10 * time.Second}
 	logf(`{"phone_listen":%q,"tailscale_ip":%q,"token_file":"/Users/stacc/.unreal-agent/phone_token"}`, listen, tailscaleIPv4())
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

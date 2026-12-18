@@ -27,10 +27,16 @@
 	</dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>SkyPhone streams your voice to your Mac over Tailscale for duplex chat.</string>
+	<key>SkyPhoneFallbackURL</key>
+	<string>$(SKY_PHONE_FALLBACK_URL)</string>
 	<key>SkyPhoneToken</key>
 	<string>$(SKY_PHONE_TOKEN)</string>
 	<key>SkyPhoneURL</key>
 	<string>$(SKY_PHONE_URL)</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

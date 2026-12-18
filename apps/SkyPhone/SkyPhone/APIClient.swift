@@ -25,6 +25,7 @@ enum APIError: LocalizedError {
 final class APIClient {
     var baseURL: String
     var token: String
+    var fallbackURL: String
 
     init() {
         let defaults = UserDefaults.standard
@@ -32,10 +33,14 @@ final class APIClient {
         let url = defaults.string(forKey: "skyphone.url")
             ?? (bundle.object(forInfoDictionaryKey: "SkyPhoneURL") as? String)
             ?? "http://100.108.126.3:8799"
+        let fallback = defaults.string(forKey: "skyphone.fallback_url")
+            ?? (bundle.object(forInfoDictionaryKey: "SkyPhoneFallbackURL") as? String)
+            ?? ""
         let tok = defaults.string(forKey: "skyphone.token")
             ?? (bundle.object(forInfoDictionaryKey: "SkyPhoneToken") as? String)
             ?? ""
         self.baseURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fallbackURL = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
         self.token = tok.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -62,9 +67,20 @@ final class APIClient {
     }
 
     func health() async -> Bool {
-        guard let req = try? makeRequest("/health") else { return false }
-        guard let _ = try? await data(for: req) else { return false }
-        return true
+        // Try primary (Tailscale); if unreachable, fall back to LAN URL.
+        var candidates = [baseURL]
+        if !fallbackURL.isEmpty && fallbackURL != baseURL { candidates.append(fallbackURL) }
+        for candidate in candidates {
+            let saved = baseURL
+            baseURL = candidate
+            defer { baseURL = saved }
+            guard let req = try? makeRequest("/health") else { continue }
+            if let _ = try? await data(for: req) {
+                baseURL = candidate
+                return true
+            }
+        }
+        return false
     }
 
     func voiceTurn(wav: Data) async throws -> VoiceTurnResponse {
