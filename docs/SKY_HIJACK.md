@@ -122,8 +122,8 @@ WebRTC peer, and drives the app's data channel protocol directly.
     rect, sleep, wait, scroll, drag, angle, label, fill, box, line, platter, circle, arc,
     release, stop, hangup
   - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
-- assertions over dc/engine logs + reports -> uat_report.json (last run: 22/22 before the
-  wire-matrix expansion; UAT now asserts 36/36).
+- assertions over dc/engine logs + reports -> uat_report.json (last live run before the
+  wire-matrix expansion: 22/22; the suite now defines 36 checks).
 
 ## Computer use (agent-in-the-loop + prompt-routed agent)
 
