@@ -45,7 +45,6 @@ STALE = [
     ("s_arc", {"type": "computer.arc", "center": [200, 200], "radius": 40, "start_degrees": 0, "end_degrees": 90, "drawing_id": "A1"}),
     ("s_release", {"type": "computer.release"}),
     ("s_stop", {"type": "computer.stop"}),
-    ("s_hangup", {"type": "computer.hangup"}),
     ("s_click_double", {"type": "computer.click", "x": 500, "y": 500, "button": "left", "count": 2}),
     # statically inferred from binary CodingKeys (candidate payloads; stale = wire-valid)
     ("s_move", {"type": "computer.move", "x": 500, "y": 300, "absolute": True}),
@@ -59,6 +58,9 @@ NEG = [
     ("n_ink_bad", {"type": "computer.ink", "tool": "pen", "size": 16,
                    "points": ["60,60", "120,60"]}, "Invalid pen size"),
 ]
+# hangup ends the app's turn/session even when stale, so it must be the very
+# last command; it may close the session gracefully instead of returning a result.
+HANGUP = [("s_hangup", {"type": "computer.hangup"})]
 
 
 def post(path, obj):
@@ -123,7 +125,8 @@ def main():
 
     cmds = ([{"name": n, "command": c, "stale": False} for n, c in FRESH] +
             [{"name": n, "command": c, "stale": True} for n, c in STALE] +
-            [{"name": n, "command": c, "stale": n != "n_ink_bad"} for n, c, _ in NEG])
+            [{"name": n, "command": c, "stale": n != "n_ink_bad"} for n, c, _ in NEG] +
+            [{"name": n, "command": c, "stale": True} for n, c in HANGUP])
     post("/queue", {"answer": "Suite complete.", "commands": cmds})
 
     # submit the prompt through the REAL app UI (types in launcher + Enter)
@@ -188,6 +191,12 @@ def main():
         st, er = statuses(name)
         joined = " ".join(er) + " " + " ".join(st.values())
         record(name, expect in joined, {"statuses": list(st.values())[:3], "errors": [e[:140] for e in er[:2]]})
+    for name, cmd in HANGUP:
+        st, er = statuses(name)
+        vals = list(st.values())
+        invalid = any("invalid_command" in v for v in vals) or any("Invalid Skydive command" in e for e in er)
+        good = (not invalid) and (any("stale_context" in v for v in vals) or (not vals and not er))
+        record(name, good, {"statuses": vals[:3], "errors": [e[:140] for e in er[:2]]})
 
     report["when"] = time.strftime("%Y-%m-%d %H:%M:%S")
     report["elapsed_s"] = round(time.time() - t0, 1)

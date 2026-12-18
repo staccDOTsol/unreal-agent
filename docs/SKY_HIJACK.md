@@ -118,9 +118,10 @@ WebRTC peer, and drives the app's data channel protocol directly.
 - feature suite in same turn (40 checks, ~2-4 s):
   - fresh (11): clear, pen, text1, eraser, selection, task.activate/dismiss/finish
     (executor env errors ok), confirm.cancel, canvas.list, inspect (inspection_pending ok)
-  - stale wire-valid (26): press(char/key), click, double click (count:2), text, styled ink,
-    rect, sleep, wait, scroll, drag, angle, label, fill, box, line, platter, circle, arc,
-    release, stop, hangup, plus statically inferred move/hotkey/polyline/canvas candidates
+  - stale wire-valid (25) + hangup tail (1): press(char/key), click, double click (count:2),
+    text, styled ink, rect, sleep, wait, scroll, drag, angle, label, fill, box, line,
+    platter, circle, arc, release, stop, plus statically inferred move/hotkey/polyline/canvas
+    candidates; `hangup` runs last because it ends the app turn/session even when stale
   - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
 - assertions over dc/engine logs + reports -> uat_report.json (last live run before the
   wire-matrix expansion: 22/22; the suite now defines 40 checks).
