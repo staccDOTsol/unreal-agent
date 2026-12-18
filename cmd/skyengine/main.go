@@ -2074,6 +2074,8 @@ func normalizeTranscript(text string) string {
 	s = maxNounRE.ReplaceAllString(s, "Mac $1")
 	s = maxsRE.ReplaceAllString(s, "Macs")
 	s = spokenDotRE.ReplaceAllString(s, ".$1")
+	s = regexp.MustCompile(`(?i)\b(open|go to|navigate to|visit)\s+(?:acts|axe)\.com\b`).ReplaceAllString(s, "$1 x.com")
+	s = regexp.MustCompile(`(?i)\b(acts|axe)\s+dot\s+com\b`).ReplaceAllString(s, "x.com")
 	words := strings.Fields(s)
 	if len(words) > 1 {
 		// Drop immediately repeated words and repeated 2-word phrases
@@ -2092,6 +2094,21 @@ func normalizeTranscript(text string) string {
 		s = strings.Join(out, " ")
 	}
 	return s
+}
+
+var openDomainRE = regexp.MustCompile(`\b(?:go to|navigate to|visit|open)\s+(?:a\s+new\s+tab\s+(?:and\s+)?(?:go\s+to\s+|to\s+)?)?(?:https?://)?([a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::[0-9]+)?(?:/\S*)?)`)
+
+// extractOpenDomain pulls a URL/domain out of "open x.com" / "go to x.com" /
+// "open a new tab and go to x.com" style requests.
+func extractOpenDomain(low string) string {
+	low = strings.ToLower(strings.TrimSpace(low))
+	if m := openDomainRE.FindStringSubmatch(low); len(m) >= 2 {
+		d := strings.TrimRight(m[1], ".,!?")
+		if strings.Contains(d, ".") && !strings.HasSuffix(d, ".") {
+			return d
+		}
+	}
+	return ""
 }
 
 func handlePrompt(prompt string, dc *webrtc.DataChannel) {
@@ -2136,11 +2153,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			}
 		}
 		low = strings.Trim(low, ".!? ")
-		domRE := regexp.MustCompile(`([a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::[0-9]+)?(?:/\S*)?)`)
-		var dom string
-		if m := regexp.MustCompile(`\b(?:go to|navigate to|visit|open)\s+(?:a\s+new\s+tab\s+(?:and\s+)?(?:go\s+to\s+|to\s+)?)?(?:https?://)?` + domRE.String()).FindStringSubmatch(low); len(m) == 3 {
-			dom = m[2]
-		}
+		dom := extractOpenDomain(low)
 		if dom != "" {
 			u := "https://" + dom
 			app := "Brave Browser"

@@ -357,6 +357,8 @@ func TestNormalizeTranscript(t *testing.T) {
 		"open the Max app":       "open the Mac app",
 		"check both max screens": "check both Macs screens",
 		"hello hello there":      "hello there",
+		"open x dot com":         "open x.com",
+		"can you open acts.com":  "can you open x.com",
 	}
 	for in, want := range cases {
 		if got := normalizeTranscript(in); got != want {
@@ -415,6 +417,22 @@ func TestNormalizeOpenURL(t *testing.T) {
 	for in, want := range cases {
 		if got := normalizeOpenURL(in); got != want {
 			t.Errorf("normalizeOpenURL(%q)=%q want %q", in, got, want)
+		}
+	}
+}
+
+func TestExtractOpenDomain(t *testing.T) {
+	cases := map[string]string{
+		"can you open x.com":                          "x.com",
+		"open a new tab and go to x.com":              "x.com",
+		"go to https://github.com/ggml-org/llama.cpp": "github.com/ggml-org/llama.cpp",
+		"open x.com.":                                 "x.com",
+		"open TextEdit":                               "",
+		"what is x.com":                               "",
+	}
+	for in, want := range cases {
+		if got := extractOpenDomain(in); got != want {
+			t.Errorf("extractOpenDomain(%q)=%q want %q", in, got, want)
 		}
 	}
 }
