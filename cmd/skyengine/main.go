@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -99,6 +100,32 @@ func wrapAnswer(text string, width, maxLines int) []string {
 var ttsUntil time.Time
 var ttsBusy bool
 var ttsPlayMu sync.Mutex
+var playCmdMu sync.Mutex
+var currentPlayCmd *exec.Cmd
+var bargeInEnabled atomic.Bool
+
+// bargeAllowed decides whether in-speech interruption is safe based on the
+// measured acoustic echo level during TTS playback (headphones/low coupling
+// allow it; built-in speakers at 1k+ RMS do not).
+func bargeAllowed(echoRMS int) bool {
+	max := 250
+	if v := strings.TrimSpace(os.Getenv("SKY_BARGE_ECHO_MAX")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			max = n
+		}
+	}
+	return echoRMS > 0 && echoRMS <= max
+}
+
+func interruptTTS() {
+	playCmdMu.Lock()
+	cmd := currentPlayCmd
+	playCmdMu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
 var lastAudioAt time.Time
 var audioDbgN int
 var frameMu sync.Mutex
@@ -815,7 +842,14 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 					}
 					micMu.Lock()
 					cp := append([]byte(nil), pkt.Payload...)
-					if !time.Now().Before(ttsUntil) && !ttsBusy {
+					inTTS := ttsBusy || time.Now().Before(ttsUntil)
+					if inTTS {
+						ttsEchoPackets = append(ttsEchoPackets, cp)
+						if len(ttsEchoPackets) > 250 {
+							ttsEchoPackets = ttsEchoPackets[len(ttsEchoPackets)-250:]
+						}
+					}
+					if !inTTS || bargeInEnabled.Load() {
 						lastAudioAt = time.Now()
 						micPackets = append(micPackets, cp)
 						if len(micPackets) > 250 {
@@ -823,12 +857,6 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 						}
 						if speechOn && len(speechPackets) < 700 {
 							speechPackets = append(speechPackets, cp)
-						}
-					} else {
-						// Echo probe / future barge-in input while TTS plays
-						ttsEchoPackets = append(ttsEchoPackets, cp)
-						if len(ttsEchoPackets) > 250 {
-							ttsEchoPackets = ttsEchoPackets[len(ttsEchoPackets)-250:]
 						}
 					}
 					micMu.Unlock()
@@ -1386,7 +1414,9 @@ func safeTTSWav(data []byte, text string) (bool, float64) {
 func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 	ttsPlayMu.Lock()
 	defer ttsPlayMu.Unlock()
+	bargeInEnabled.Store(false)
 	defer func() {
+		bargeInEnabled.Store(false)
 		micMu.Lock()
 		ttsBusy = false
 		ttsUntil = time.Now().Add(200 * time.Millisecond)
@@ -1443,17 +1473,28 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		micMu.Unlock()
 		if len(buf) >= 8 {
 			if r, e := vadRMS(buf); e == nil {
-				logf(`{"tts_echo_rms":%d,"pkts":%d}`, r, len(buf))
+				allowed := bargeAllowed(r)
+				bargeInEnabled.Store(allowed)
+				logf(`{"tts_echo_rms":%d,"pkts":%d,"barge_in":%v}`, r, len(buf), allowed)
 			}
 		}
 	}()
 	playDone := make(chan error, 1)
+	playCmdMu.Lock()
+	cmd := exec.Command("afplay", "-v", "1.0", playPath)
+	currentPlayCmd = cmd
+	playCmdMu.Unlock()
 	go func() {
-		err := exec.Command("afplay", "-v", "1.0", playPath).Run()
+		err := cmd.Run()
 		if err != nil {
 			// fall back to the logged-in user's audio session
 			err = exec.Command("su", "stacc", "-c", "afplay -v 1.0 "+playPath).Run()
 		}
+		playCmdMu.Lock()
+		if currentPlayCmd == cmd {
+			currentPlayCmd = nil
+		}
+		playCmdMu.Unlock()
 		playDone <- err
 	}()
 	// Do NOT send RTP on the WebRTC audio track: the Skydive app drops and
@@ -3037,8 +3078,8 @@ func micLoop() {
 	for {
 		time.Sleep(160 * time.Millisecond)
 		micMu.Lock()
-		if ttsBusy || time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) {
-			// drop our own TTS/echo tail
+		if time.Now().Before(micCooldown) || ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) {
+			// drop our own TTS/echo tail unless low-echo barge-in is enabled
 			micPackets = nil
 			speechOn = false
 			speechPackets = nil
@@ -3109,7 +3150,7 @@ func micLoop() {
 			}
 			loudTicks = 0
 			micMu.Lock()
-			if ttsBusy || time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) || micBusy {
+			if ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) || time.Now().Before(micCooldown) || micBusy {
 				micMu.Unlock()
 				continue
 			}
@@ -3154,7 +3195,7 @@ func micLoop() {
 		speechSilentTicks = 0
 		micPackets = nil
 		gen := audioGen
-		held := ttsBusy || time.Now().Before(ttsUntil) || micBusy || gen != audioGen
+		held := ((ttsBusy || time.Now().Before(ttsUntil)) && !bargeInEnabled.Load()) || micBusy || gen != audioGen
 		durMs := time.Since(speechStartedAt).Milliseconds()
 		micMu.Unlock()
 		if held || len(pkts) < 15 {
@@ -3257,8 +3298,14 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	}
 	logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d,"waited_dc":%v}`, text, rms, sttMs, len(pkts), waited)
 	micMu.Lock()
+	wasBarge := ttsBusy || time.Now().Before(ttsUntil)
 	micBusy = false
 	micMu.Unlock()
+	if wasBarge {
+		interruptTTS()
+		logf(`{"barge_in":true,"text":%q}`, text)
+		time.Sleep(120 * time.Millisecond)
+	}
 	if dc == nil {
 		return
 	}

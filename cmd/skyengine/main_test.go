@@ -339,3 +339,12 @@ func TestIsScreenQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestBargeAllowed(t *testing.T) {
+	if !bargeAllowed(120) {
+		t.Error("low echo should allow barge-in")
+	}
+	if bargeAllowed(993) || bargeAllowed(3495) || bargeAllowed(0) {
+		t.Error("speaker-level echo / zero must not allow barge-in")
+	}
+}
