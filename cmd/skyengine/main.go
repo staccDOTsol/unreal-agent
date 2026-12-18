@@ -1102,6 +1102,7 @@ func startAdmin() {
 		http.ServeFile(w, r, "/tmp/sky_fused.json")
 	})
 	mux.HandleFunc("/sim_mic", handleSimMic)
+	mux.HandleFunc("/display", handleDisplay)
 	mux.HandleFunc("/self", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(selfAwareness())

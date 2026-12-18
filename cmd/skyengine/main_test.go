@@ -436,3 +436,19 @@ func TestExtractOpenDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeNextRun(t *testing.T) {
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.Local)
+	if nr, ok := computeNextRun("every 15m", now); !ok || !nr.Equal(now.Add(15*time.Minute)) {
+		t.Fatalf("every 15m => %v %v", nr, ok)
+	}
+	if nr, ok := computeNextRun("daily 10:30", now); !ok || nr.Hour() != 10 || nr.Minute() != 30 || nr.Day() != 18 {
+		t.Fatalf("daily 10:30 => %v %v", nr, ok)
+	}
+	if nr, ok := computeNextRun("daily 08:00", now); !ok || nr.Day() != 19 {
+		t.Fatalf("daily wrap => %v %v", nr, ok)
+	}
+	if _, ok := computeNextRun("bogus", now); ok {
+		t.Fatal("bogus should fail")
+	}
+}

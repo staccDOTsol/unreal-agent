@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,9 @@ type Workflow struct {
 	Steps     []WorkflowStep `json:"steps"`
 	Nudges    []string       `json:"nudges,omitempty"`
 	Error     string         `json:"error,omitempty"`
+	Schedule  string         `json:"schedule,omitempty"`
+	LastRun   string         `json:"last_run,omitempty"`
+	NextRun   string         `json:"next_run,omitempty"`
 	CreatedAt string         `json:"created_at"`
 	UpdatedAt string         `json:"updated_at"`
 }
@@ -133,6 +137,115 @@ func startWorkflowRunner() {
 			runWorkflow(id)
 		}
 	}()
+	go workflowSchedulerLoop()
+}
+
+// computeNextRun parses "every 15m"/"every 30s" or "daily HH:MM" schedules.
+func computeNextRun(schedule string, from time.Time) (time.Time, bool) {
+	s := strings.ToLower(strings.TrimSpace(schedule))
+	if s == "" {
+		return time.Time{}, false
+	}
+	if strings.HasPrefix(s, "every ") {
+		d, err := time.ParseDuration(strings.TrimSpace(strings.TrimPrefix(s, "every ")))
+		if err != nil || d < time.Second {
+			return time.Time{}, false
+		}
+		return from.Add(d), true
+	}
+	if strings.HasPrefix(s, "daily ") {
+		hm := strings.TrimSpace(strings.TrimPrefix(s, "daily "))
+		parts := strings.Split(hm, ":")
+		if len(parts) != 2 {
+			return time.Time{}, false
+		}
+		h, err1 := strconv.Atoi(parts[0])
+		m, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+			return time.Time{}, false
+		}
+		loc := from.Location()
+		next := time.Date(from.Year(), from.Month(), from.Day(), h, m, 0, 0, loc)
+		if !next.After(from) {
+			next = next.Add(24 * time.Hour)
+		}
+		return next, true
+	}
+	return time.Time{}, false
+}
+
+func workflowSchedulerLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		checkScheduledWorkflows()
+	}
+}
+
+func checkScheduledWorkflows() {
+	now := time.Now()
+	wfMu.Lock()
+	var toRun []string
+	for _, w := range wfList {
+		if w.Schedule == "" {
+			continue
+		}
+		if w.Status == "paused" || w.Status == "cancelled" {
+			continue
+		}
+		if w.Status != "scheduled" {
+			continue
+		}
+		if w.NextRun == "" {
+			if nr, ok := computeNextRun(w.Schedule, now); ok {
+				w.NextRun = nr.Format(time.RFC3339)
+				w.UpdatedAt = nowISO()
+			} else {
+				continue
+			}
+		}
+		nr, err := time.Parse(time.RFC3339, w.NextRun)
+		if err != nil || now.Before(nr) {
+			continue
+		}
+		// Spawn a fresh run instance from the schedule template.
+		run := &Workflow{
+			ID:        fmt.Sprintf("wf-%d", time.Now().UnixNano()),
+			Title:     w.Title,
+			Goal:      w.Goal,
+			Status:    "queued",
+			Steps:     make([]WorkflowStep, 0, len(w.Steps)),
+			Nudges:    append([]string(nil), w.Nudges...),
+			CreatedAt: nowISO(),
+			UpdatedAt: nowISO(),
+		}
+		for i, st := range w.Steps {
+			run.Steps = append(run.Steps, WorkflowStep{Index: i, Instruction: st.Instruction, Status: "pending"})
+		}
+		if len(run.Steps) == 0 {
+			for i, instr := range planWorkflowSteps(w.Goal) {
+				run.Steps = append(run.Steps, WorkflowStep{Index: i, Instruction: instr, Status: "pending"})
+			}
+		}
+		w.LastRun = nowISO()
+		if next, ok := computeNextRun(w.Schedule, now); ok {
+			w.NextRun = next.Format(time.RFC3339)
+		}
+		w.UpdatedAt = nowISO()
+		wfList = append([]*Workflow{run}, wfList...)
+		toRun = append(toRun, run.ID)
+		logf(`{"workflow_scheduled_spawn":%q,"run":%q,"next":%q}`, w.ID, run.ID, w.NextRun)
+	}
+	if len(toRun) > 0 {
+		workflowSaveLocked()
+	}
+	wfMu.Unlock()
+	for _, id := range toRun {
+		select {
+		case wfQueue <- id:
+		default:
+		}
+	}
 }
 
 func runWorkflow(id string) {
@@ -252,8 +365,13 @@ func planWorkflowSteps(goal string) []string {
 }
 
 func createWorkflow(goal, title string, steps []string) Workflow {
+	return createWorkflowScheduled(goal, title, steps, "")
+}
+
+func createWorkflowScheduled(goal, title string, steps []string, schedule string) Workflow {
 	goal = strings.TrimSpace(goal)
 	title = strings.TrimSpace(title)
+	schedule = strings.TrimSpace(schedule)
 	if title == "" {
 		title = goal
 		if len([]rune(title)) > 60 {
@@ -275,13 +393,22 @@ func createWorkflow(goal, title string, steps []string) Workflow {
 	for i, st := range steps {
 		w.Steps = append(w.Steps, WorkflowStep{Index: i, Instruction: strings.TrimSpace(st), Status: "pending"})
 	}
+	if schedule != "" {
+		if nr, ok := computeNextRun(schedule, time.Now()); ok {
+			w.Schedule = schedule
+			w.Status = "scheduled"
+			w.NextRun = nr.Format(time.RFC3339)
+		}
+	}
 	wfMu.Lock()
 	wfList = append([]*Workflow{w}, wfList...)
 	workflowSaveLocked()
 	wfMu.Unlock()
-	select {
-	case wfQueue <- w.ID:
-	default:
+	if w.Status == "queued" {
+		select {
+		case wfQueue <- w.ID:
+		default:
+		}
 	}
 	return *w
 }
@@ -322,10 +449,21 @@ func controlWorkflow(id, action, text string) (Workflow, bool) {
 	}
 	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "pause":
-		if w.Status == "running" || w.Status == "queued" {
+		if w.Status == "running" || w.Status == "queued" || w.Status == "scheduled" {
 			w.Status = "paused"
 		}
 	case "resume":
+		if w.Status == "paused" && w.Schedule != "" {
+			if nr, ok := computeNextRun(w.Schedule, time.Now()); ok {
+				w.NextRun = nr.Format(time.RFC3339)
+			}
+			w.Status = "scheduled"
+			w.UpdatedAt = nowISO()
+			workflowSaveLocked()
+			wfMu.Unlock()
+			snap := workflowSnapshotLocked(w)
+			return snap, true
+		}
 		if w.Status == "paused" || w.Status == "cancelled" || w.Status == "error" {
 			if w.Status == "cancelled" || w.Status == "error" {
 				// resume from the first unfinished step
@@ -419,10 +557,11 @@ func registerWorkflowRoutes(mux *http.ServeMux, auth func(*http.Request) bool) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "workflows": listWorkflows()})
 		case http.MethodPost:
 			var req struct {
-				Goal  string   `json:"goal"`
-				Text  string   `json:"text"`
-				Title string   `json:"title"`
-				Steps []string `json:"steps"`
+				Goal     string   `json:"goal"`
+				Text     string   `json:"text"`
+				Title    string   `json:"title"`
+				Steps    []string `json:"steps"`
+				Schedule string   `json:"schedule"`
 			}
 			if json.NewDecoder(r.Body).Decode(&req) != nil {
 				http.Error(w, "bad json", 400)
@@ -436,7 +575,7 @@ func registerWorkflowRoutes(mux *http.ServeMux, auth func(*http.Request) bool) {
 				http.Error(w, "goal required", 400)
 				return
 			}
-			wf := createWorkflow(goal, req.Title, req.Steps)
+			wf := createWorkflowScheduled(goal, req.Title, req.Steps, req.Schedule)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "workflow": wf})
 		default:
 			http.Error(w, "method not allowed", 405)

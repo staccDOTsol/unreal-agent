@@ -164,6 +164,13 @@ func startPhoneServer() {
 		return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 	}
 	registerWorkflowRoutes(mux, auth)
+	mux.HandleFunc("/api/display", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(r) {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		handleDisplay(w, r)
+	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "lane": voiceLaneID(), "tailscale_ip": tailscaleIPv4()})
