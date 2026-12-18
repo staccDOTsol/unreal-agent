@@ -79,8 +79,34 @@ func tailscaleIPv4() string {
 	return ""
 }
 
+func wavIs16kMono16(wav []byte) bool {
+	if len(wav) < 44 || string(wav[0:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
+		return false
+	}
+	for i := 12; i+8 <= len(wav); {
+		id := string(wav[i : i+4])
+		sz := int(uint32(wav[i+4]) | uint32(wav[i+5])<<8 | uint32(wav[i+6])<<16 | uint32(wav[i+7])<<24)
+		if id == "fmt " && sz >= 16 && i+8+16 <= len(wav) {
+			af := int(uint16(wav[i+8]) | uint16(wav[i+9])<<8)
+			ch := int(uint16(wav[i+10]) | uint16(wav[i+11])<<8)
+			sr := int(uint32(wav[i+12]) | uint32(wav[i+13])<<8 | uint32(wav[i+14])<<16 | uint32(wav[i+15])<<24)
+			bits := int(uint16(wav[i+22]) | uint16(wav[i+23])<<8)
+			return af == 1 && ch == 1 && sr == 16000 && bits == 16
+		}
+		if sz < 0 {
+			return false
+		}
+		i += 8 + sz + (sz & 1)
+	}
+	return false
+}
+
 func wavTo16kMono(wav []byte) ([]byte, error) {
-	// Fast path: already RIFF WAVE; rewrite through ffmpeg only when needed.
+	// Fast path: SkyPhone already streams 16k mono PCM16 WAV; skip
+	// tempfile + ffmpeg subprocess entirely for the common case.
+	if wavIs16kMono16(wav) {
+		return wav, nil
+	}
 	dir, err := os.MkdirTemp("", "sky-phone-")
 	if err != nil {
 		return nil, err

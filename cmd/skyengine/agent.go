@@ -505,8 +505,17 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 			history = append(history, "time budget reached")
 			break
 		}
-		obs := observeScreen()
-		lw := getSkyWindowsLocal()
+		// Fan out screenshot+OCR, window list, and AX tree concurrently: each
+		// agent step used to spend ~2.5s serialized before the model call.
+		var obs screenObs
+		var lw skyWindowsInfo
+		var axRes skyAXResult
+		var stepWG sync.WaitGroup
+		stepWG.Add(3)
+		go func() { defer stepWG.Done(); obs = observeScreen() }()
+		go func() { defer stepWG.Done(); lw = getSkyWindowsLocal() }()
+		go func() { defer stepWG.Done(); axRes = runSkyAXLocal() }()
+		stepWG.Wait()
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "LANE: %s\nGOAL: %s\n", lane, goal)
 		sb.WriteString(selfAwarenessText() + "\n")
@@ -523,7 +532,7 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 			wl := strings.Join(obs.Windows, " | ")
 			fmt.Fprintf(&sb, "Windows: %s\n", wl[:min(len(wl), 400)])
 		}
-		if axRes := runSkyAXLocal(); len(axRes.Apps) > 0 {
+		if len(axRes.Apps) > 0 {
 			if lines := axClickableLines(axRes, picW, picH, 35); len(lines) > 0 {
 				sb.WriteString("Clickable accessibility elements on this Mac (picture x,y: label [role]) — prefer these exact coords for tabs/buttons/links:\n")
 				for _, ln := range lines {
