@@ -38,19 +38,21 @@ type TopoSnapshot struct {
 }
 
 var (
-	topoMu        sync.RWMutex
-	topoSnapshot  TopoSnapshot
-	topoMirrors   []string
-	audioFallback string
-	tunnelMu      sync.Mutex
-	tunnelCmd     *exec.Cmd
-	tunnelTarget  string
+	topoMu             sync.RWMutex
+	topoSnapshot       TopoSnapshot
+	topoMirrors        []string
+	topoUpdated        time.Time
+	audioFallback      string
+	audioFallbackAlias string
+	tunnelMu           sync.Mutex
+	tunnelCmd          *exec.Cmd
+	tunnelTarget       string
 )
 
 const topoProbeScript = `h=$(hostname 2>/dev/null || uname -n); printf 'hn=%s\n' "$h"; printf 'os=%s\n' "$(uname -s 2>/dev/null)"; printf 'arch=%s\n' "$(uname -m 2>/dev/null)"; curl -sf -m 1 http://127.0.0.1:8180/health >/dev/null 2>&1 && echo audio=1 || echo audio=0; curl -sf -m 1 http://127.0.0.1:8791/health >/dev/null 2>&1 && echo ink=1 || echo ink=0; curl -sf -m 1 http://127.0.0.1:8599/status >/dev/null 2>&1 && echo sky=1 || echo sky=0`
 
 func sshBaseArgs(home string) []string {
-	args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=accept-new"}
+	args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new"}
 	if cfg := filepath.Join(home, ".ssh", "config"); fileExists(cfg) {
 		args = append(args, "-F", cfg)
 	}
@@ -76,7 +78,7 @@ func probeTopoNode(home string, cand remotes.Candidate, local string) TopoNode {
 	if strings.TrimSpace(target) == "" {
 		target = cand.Name
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	args := append(sshBaseArgs(home), target, topoProbeScript)
 	cmd := exec.CommandContext(ctx, "ssh", args...)
@@ -228,13 +230,30 @@ func discoverTopology(home string) {
 		Mirrors: mirrors,
 	}
 	topoMu.Lock()
+	prevMirrors := append([]string(nil), topoMirrors...)
+	prevUpdated := topoUpdated
+	topoMu.Unlock()
+	// Sticky coordination: a single slow/timed-out probe under heavy peer load
+	// must not drop known peers for coordination.
+	if len(mirrors) == 0 && len(prevMirrors) > 0 && time.Since(prevUpdated) < 5*time.Minute {
+		mirrors = prevMirrors
+	}
+	topoMu.Lock()
 	topoMirrors = mirrors
+	topoUpdated = time.Now()
+	prevAlias := audioFallbackAlias
 	topoMu.Unlock()
 	if audioPeer != "" {
 		if ensureAudioTunnel(home, audioPeer) {
 			setAudioFallback("http://127.0.0.1:8181")
+			topoMu.Lock()
+			audioFallbackAlias = audioPeer
+			topoMu.Unlock()
 			snap.AudioFB = audioPeer
 		}
+	} else if prevAlias != "" && httpOK("http://127.0.0.1:8181/health", 800*time.Millisecond) {
+		setAudioFallback("http://127.0.0.1:8181")
+		snap.AudioFB = prevAlias
 	}
 	if data, err := json.MarshalIndent(snap, "", "  "); err == nil {
 		_ = os.WriteFile(filepath.Join(home, ".unreal-agent", "topology.json"), data, 0o644)
