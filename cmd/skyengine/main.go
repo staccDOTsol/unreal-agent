@@ -3379,14 +3379,45 @@ func isNonSpeechText(text string) bool {
 	return strings.HasPrefix(t, "(") || strings.HasPrefix(t, "[") || strings.HasPrefix(t, "*")
 }
 
-// chooseSTT prefers the stronger whisper-server transcript and falls back to
-// the fast Nemotron transcript when whisper is unavailable or returned nothing.
+func sttWordCount(s string) int {
+	return len(strings.Fields(strings.TrimSpace(s)))
+}
+
+var shortSTTHallucinations = map[string]bool{
+	"my guy": true, "thank you": true, "thanks": true, "thank you very much": true,
+	"thanks for watching": true, "please subscribe": true, "hmm": true, "hm": true,
+	"you": true, "bye": true, "bye bye": true, "sorry": true, "i'm sorry": true,
+	"okay": true, "ok": true, "yes": true, "no": true,
+}
+
+// chooseSTT prefers the stronger whisper-server transcript, but a tiny
+// hallucinated/gated whisper result must never override a fuller Nemotron
+// transcript (e.g. whisper "My guy." vs nemotron "Put your cursor ... click
+// on the tab."). Also catches whisper "time" vs nemotron "tab" on commands.
 func chooseSTT(wsText string, wsOK bool, localText string, localOK bool) (string, string) {
-	if wsOK && strings.TrimSpace(wsText) != "" {
-		return strings.TrimSpace(wsText), "whisper-server"
+	ws := strings.TrimSpace(wsText)
+	loc := strings.TrimSpace(localText)
+	if wsOK && ws != "" {
+		if localOK && loc != "" {
+			wc, lc := sttWordCount(ws), sttWordCount(loc)
+			key := strings.ToLower(strings.Trim(ws, ".!?, "))
+			if wc < 4 && lc >= wc+3 {
+				return loc, "nemotron"
+			}
+			if shortSTTHallucinations[key] && lc > wc {
+				return loc, "nemotron"
+			}
+			// Command disambiguation: Whisper sometimes hears "tab" as "time".
+			wsLow, locLow := strings.ToLower(ws), strings.ToLower(loc)
+			if strings.Contains(locLow, "tab") && !strings.Contains(wsLow, "tab") &&
+				(strings.Contains(wsLow, "time") || strings.Contains(wsLow, "tap")) && lc >= wc-1 {
+				return loc, "nemotron"
+			}
+		}
+		return ws, "whisper-server"
 	}
-	if localOK && strings.TrimSpace(localText) != "" {
-		return strings.TrimSpace(localText), "nemotron"
+	if localOK && loc != "" {
+		return loc, "nemotron"
 	}
 	return "", ""
 }

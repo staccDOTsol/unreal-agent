@@ -506,6 +506,14 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 			wl := strings.Join(obs.Windows, " | ")
 			fmt.Fprintf(&sb, "Windows: %s\n", wl[:min(len(wl), 400)])
 		}
+		if axRes := runSkyAXLocal(); len(axRes.Apps) > 0 {
+			if lines := axClickableLines(axRes, picW, picH, 35); len(lines) > 0 {
+				sb.WriteString("Clickable accessibility elements on this Mac (picture x,y: label [role]) — prefer these exact coords for tabs/buttons/links:\n")
+				for _, ln := range lines {
+					sb.WriteString(ln + "\n")
+				}
+			}
+		}
 		fmt.Fprintf(&sb, "This Mac OCR items (picture x,y: text):\n")
 		n := 0
 		for _, it := range obs.Items {

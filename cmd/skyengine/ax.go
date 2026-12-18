@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -219,6 +220,46 @@ func mergeTextLists(lists ...[]string) []string {
 			}
 			seen[k] = true
 			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// axClickableLines returns exact accessibility targets (tabs, buttons, links,
+// fields) with picture coordinates so the agent clicks the real element
+// instead of guessing from blurry screenshot OCR.
+func axClickableLines(res skyAXResult, picW, picH, max int) []string {
+	sw, sh := res.mainBounds()
+	out := []string{}
+	seen := map[string]bool{}
+	clickRoles := map[string]bool{
+		"AXRadioButton": true, "AXButton": true, "AXLink": true, "AXTextField": true,
+		"AXCheckBox": true, "AXTabGroup": false, "AXMenuItem": false,
+	}
+	for _, app := range res.Apps {
+		for _, it := range app.Items {
+			if !clickRoles[it.Role] || !it.HasBounds || it.W <= 0 || it.H <= 0 {
+				continue
+			}
+			t := strings.Join(strings.Fields(it.Text), " ")
+			if len([]rune(t)) < 2 || len([]rune(t)) > 60 {
+				continue
+			}
+			nx := (it.X + it.W/2) / sw
+			ny := (it.Y + it.H/2) / sh
+			if nx < 0 || nx > 1 || ny < 0 || ny > 1 {
+				continue
+			}
+			px, py := int(nx*float64(picW)), int(ny*float64(picH))
+			key := fmt.Sprintf("%d,%d:%s", px, py, strings.ToLower(t))
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, fmt.Sprintf("%d,%d: %s [%s]", px, py, t, strings.TrimPrefix(it.Role, "AX")))
+			if len(out) >= max {
+				return out
+			}
 		}
 	}
 	return out

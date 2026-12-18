@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -389,5 +390,15 @@ func TestChooseSTT(t *testing.T) {
 	}
 	if tx, _ := chooseSTT(" ", true, " ", true); tx != "" {
 		t.Fatalf("empty expected, got %q", tx)
+	}
+	long := "Put your cursor to the top left and click on the tab."
+	if tx, src := chooseSTT("My guy.", true, long, true); tx != long || src != "nemotron" {
+		t.Fatalf("short whisper hallucination should defer to nemotron: %q %q", tx, src)
+	}
+	if tx, src := chooseSTT("Thank you.", true, "We'll get you those lanes up.", true); tx != "We'll get you those lanes up." || src != "nemotron" {
+		t.Fatalf("thank-you hallucination should defer: %q %q", tx, src)
+	}
+	if tx, src := chooseSTT("Which computer are you on that you're looking at that time?", true, "Which computer are you on that you're looking at that tab?", true); !strings.Contains(tx, "tab") || src != "nemotron" {
+		t.Fatalf("tab/time disambiguation failed: %q %q", tx, src)
 	}
 }
