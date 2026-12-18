@@ -98,6 +98,8 @@ func wrapAnswer(text string, width, maxLines int) []string {
 }
 
 var ttsUntil time.Time
+var ttsBusy bool
+var ttsPlayMu sync.Mutex
 var lastAudioAt time.Time
 var audioDbgN int
 var frameMu sync.Mutex
@@ -814,7 +816,7 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 					micMu.Lock()
 					// Always buffer recent speech (including while a turn is busy or
 					// briefly cooling down); only skip our own TTS echo tail.
-					if !time.Now().Before(ttsUntil) {
+					if !time.Now().Before(ttsUntil) && !ttsBusy {
 						lastAudioAt = time.Now()
 						cp := append([]byte(nil), pkt.Payload...)
 						micPackets = append(micPackets, cp)
@@ -1310,6 +1312,14 @@ func readVariantIndex() int {
 }
 
 func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
+	ttsPlayMu.Lock()
+	defer ttsPlayMu.Unlock()
+	defer func() {
+		micMu.Lock()
+		ttsBusy = false
+		ttsUntil = time.Now().Add(200 * time.Millisecond)
+		micMu.Unlock()
+	}()
 	t0 := time.Now()
 	playPath := "/tmp/sky_tts_mlx.wav"
 	backend := "mlx"
@@ -2163,6 +2173,13 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			}
 			gen := turnGen.Add(1)
 			tr := audioTrack
+			micMu.Lock()
+			ttsBusy = true
+			micPackets = nil
+			speechOn = false
+			speechPackets = nil
+			speechSilentTicks = 0
+			micMu.Unlock()
 			go func(text string) {
 				playTTS(text, tr)
 				// undraw both screens once the answer has been spoken
@@ -2820,7 +2837,7 @@ func micLoop() {
 	for {
 		time.Sleep(160 * time.Millisecond)
 		micMu.Lock()
-		if time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) {
+		if ttsBusy || time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) {
 			// drop our own TTS/echo tail
 			micPackets = nil
 			speechOn = false
@@ -2892,7 +2909,7 @@ func micLoop() {
 			}
 			loudTicks = 0
 			micMu.Lock()
-			if time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) || micBusy {
+			if ttsBusy || time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) || micBusy {
 				micMu.Unlock()
 				continue
 			}
@@ -2937,7 +2954,7 @@ func micLoop() {
 		speechSilentTicks = 0
 		micPackets = nil
 		gen := audioGen
-		held := time.Now().Before(ttsUntil) || micBusy || gen != audioGen
+		held := ttsBusy || time.Now().Before(ttsUntil) || micBusy || gen != audioGen
 		durMs := time.Since(speechStartedAt).Milliseconds()
 		micMu.Unlock()
 		if held || len(pkts) < 15 {
@@ -2997,7 +3014,7 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	}
 	fillerLow := strings.ToLower(strings.Trim(strings.TrimSpace(text), ".!?, "))
 	switch fillerLow {
-	case "mm-hmm", "mm hmm", "mhm", "mhmm", "uh-huh", "uh huh", "uhhuh", "hmm", "hm", "um", "umm", "uh", "uhh", "mm", "m", "huh", "ha", "ah", "oh":
+	case "mm-hmm", "mm hmm", "mhm", "mhmm", "uh-huh", "uh huh", "uhhuh", "hmm", "hm", "um", "umm", "uh", "uhh", "mm", "m", "huh", "ha", "ah", "oh", "you", "the", "a", "an", "and", "so", "to", "me", "my", "is", "it", "i", "we", "they", "he", "she", "this", "that":
 		logf(`{"stt_dropped":%q,"rms":%d,"why":"filler","pkts":%d}`, text, rms, len(pkts))
 		return
 	}
