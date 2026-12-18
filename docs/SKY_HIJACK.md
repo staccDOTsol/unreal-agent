@@ -115,14 +115,15 @@ WebRTC peer, and drives the app's data channel protocol directly.
   launcher starts session (presses "Speak to Skydive" if idle)
 - real UI type + Enter -> input.text.append -> input.accepted -> answer -> inspect -> ink
   clear/text1/pen -> label -> tts_sent
-- feature suite in same turn (35 checks, ~2-4 s):
+- feature suite in same turn (36 checks, ~2-4 s):
   - fresh (11): clear, pen, text1, eraser, selection, task.activate/dismiss/finish
     (executor env errors ok), confirm.cancel, canvas.list, inspect (inspection_pending ok)
-  - stale wire-valid (21): press(char/key), click, text, styled ink, rect, sleep, wait,
-    scroll, drag, angle, label, fill, box, line, platter, circle, arc, release, stop, hangup
+  - stale wire-valid (22): press(char/key), click, double click (count:2), text, styled ink,
+    rect, sleep, wait, scroll, drag, angle, label, fill, box, line, platter, circle, arc,
+    release, stop, hangup
   - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
 - assertions over dc/engine logs + reports -> uat_report.json (last run: 22/22 before the
-  wire-matrix expansion; UAT now asserts 35/35).
+  wire-matrix expansion; UAT now asserts 36/36).
 
 ## Computer use (agent-in-the-loop + prompt-routed agent)
 
@@ -146,11 +147,12 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
   local 9B fallback. Normal questions never use the tool loop.
 - Latency: in-memory result bus + calibrated frame-timestamp fast path; a click
   round-trip is typically 60–550 ms. `/obs` ≈ 0.8–2 s (screencapture + OCR).
-- Tool alphabet exposed to the agent: click(left/right/middle), type literal text,
-  press key, draw ink shapes/text, ink, erase/clear, inspect, sleep, scroll, drag,
-  label, fill, angle, release, stop, hangup, canvaslist, confirmcancel, wait,
-  task.activate/dismiss/finish, done. (`divebar cu click` count/double currently maps
-  to one command payload; the wire double-click payload is not validated yet.)
+- Tool alphabet exposed to the agent: click(left/right/middle, count for double),
+  type literal text, press key, draw ink shapes/text, ink, erase/clear, inspect,
+  sleep, scroll, drag, label, fill, angle, release, stop, hangup, canvaslist,
+  confirmcancel, wait, task.activate/dismiss/finish, done. `divebar cu click X Y double`
+  sends `count:2`; UAT includes a stale-validity check for that payload (alongside the
+  validated single-click payload) so the next live run confirms it.
 
 ## Validated wire payloads (fuzz round 2, stale_context = wire-valid)
 - scroll: `{"type":"computer.scroll","dy":10,"dx":0}` (both dy & dx required; optional at/absolute/relative/ms/from).

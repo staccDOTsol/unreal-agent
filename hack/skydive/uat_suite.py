@@ -46,6 +46,7 @@ STALE = [
     ("s_release", {"type": "computer.release"}),
     ("s_stop", {"type": "computer.stop"}),
     ("s_hangup", {"type": "computer.hangup"}),
+    ("s_click_double", {"type": "computer.click", "x": 500, "y": 500, "button": "left", "count": 2}),
 ]
 NEG = [
     ("n_rect_bare", {"type": "computer.rect"}, "invalid_command"),

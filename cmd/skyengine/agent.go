@@ -398,8 +398,12 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		if button != "right" && button != "middle" {
 			button = "left"
 		}
-		return map[string]any{"type": "computer.click", "x": x, "y": y, "button": button},
-			fmt.Sprintf("Clicked %s at %d,%d.", button, x, y)
+		cmd := map[string]any{"type": "computer.click", "x": x, "y": y, "button": button}
+		count := num("count", 1)
+		if count > 1 {
+			cmd["count"] = count
+		}
+		return cmd, fmt.Sprintf("Clicked %s at %d,%d.", button, x, y)
 	case "type":
 		txt := str("text")
 		if txt == "" {

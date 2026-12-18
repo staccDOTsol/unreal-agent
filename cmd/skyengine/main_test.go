@@ -169,6 +169,14 @@ func TestActionToCommandFullWireAlphabet(t *testing.T) {
 	if cmd.(map[string]any)["degrees"] != 360 {
 		t.Fatalf("angle clamp = %#v", cmd)
 	}
+	cmd, _ = actionToCommand("click", map[string]any{"x": float64(50), "y": float64(60), "count": float64(2)}, 1024, 660)
+	if cmd.(map[string]any)["count"] != 2 {
+		t.Fatalf("double click count = %#v", cmd)
+	}
+	cmd, _ = actionToCommand("click", map[string]any{"x": float64(50), "y": float64(60)}, 1024, 660)
+	if _, ok := cmd.(map[string]any)["count"]; ok {
+		t.Fatalf("single click should keep the validated payload shape: %#v", cmd)
+	}
 }
 
 func TestChatWithFallbackUsesNextRoute(t *testing.T) {
