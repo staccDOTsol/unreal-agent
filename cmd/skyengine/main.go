@@ -1102,6 +1102,10 @@ func startAdmin() {
 		http.ServeFile(w, r, "/tmp/sky_fused.json")
 	})
 	mux.HandleFunc("/sim_mic", handleSimMic)
+	mux.HandleFunc("/self", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(selfAwareness())
+	})
 	mux.HandleFunc("/interrupt", func(w http.ResponseWriter, r *http.Request) {
 		interruptTTS()
 		w.Header().Set("Content-Type", "application/json")

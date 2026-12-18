@@ -10,8 +10,10 @@ guard let img = NSImage(contentsOfFile: path), let cg = img.cgImage(forProposedR
 let W = Double(cg.width), H = Double(cg.height)
 var items: [[String: Any]] = []
 let req = VNRecognizeTextRequest()
-req.recognitionLevel = .fast
-req.usesLanguageCorrection = false
+req.recognitionLevel = .accurate
+req.usesLanguageCorrection = true
+req.recognitionLanguages = ["en-US"]
+req.minimumTextHeight = 0.005
 let handler = VNImageRequestHandler(cgImage: cg, options: [:])
 try? handler.perform([req])
 for obs in (req.results ?? []) {

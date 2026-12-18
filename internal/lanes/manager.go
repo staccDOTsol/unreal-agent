@@ -3,7 +3,6 @@ package lanes
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -509,31 +508,16 @@ func (manager *Manager) runTurn(ctx context.Context, lane *Lane, prompt string) 
 	if prompt == "" {
 		prompt = "What is in your quadrant? Reply in one short sentence."
 	}
-	frame, err := manager.frameFor(lane)
-	if err != nil {
-		lane.Status = "error"
-		lane.Error = err.Error()
-		lane.UpdatedAt = time.Now()
-		return "", Usage{}, err
-	}
 	lane.Status = "busy"
 	lane.Error = ""
 	lane.UpdatedAt = time.Now()
 
-	userContent := []map[string]any{
-		{"type": "text", "text": prompt},
-		{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(frame)}},
-	}
-	messages := []chatMessage{{Role: "system", Content: manager.systemPrompt}}
-	messages = append(messages, lane.history...)
-	messages = append(messages, chatMessage{Role: "user", Content: userContent})
-
-	reply, usage, err := manager.callGateway(ctx, lane.Model, messages)
+	reply, usage, err := manager.runLaneAgent(ctx, lane, prompt)
 	if err != nil {
 		lane.Status = "error"
 		lane.Error = err.Error()
 		lane.UpdatedAt = time.Now()
-		return "", Usage{}, err
+		return "", usage, err
 	}
 	lane.history = append(lane.history,
 		chatMessage{Role: "user", Content: prompt},

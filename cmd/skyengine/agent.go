@@ -459,7 +459,7 @@ func runComputerUseLane(lane, goal string, sendScan func(name string, cmd any, s
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	system := fmt.Sprintf(`You are the single computer-use agent for the %q lane on this Mac, with one persistent conversation context. You drive everything yourself: inspect the visible space, read windows, open/switch apps, click, type and scroll to gather real context before answering. Never ask the user what is on screen or which apps they mean — go look, click around and gather it. You can also read the other Mac's lane-wise views in the observation, and use the read tool to inspect a specific app/window on this Mac or the other Mac.
+	system := fmt.Sprintf(`You are the single computer-use agent for the %q lane on this Mac, with one persistent conversation context. You are self-aware: SELF-STATE in each observation describes your own voice/model pipeline, lanes, lane views and peers, so use it when asked about your own setup. You drive everything yourself: inspect the visible space, read windows, open/switch apps, click, type and scroll to gather real context before answering. Never ask the user what is on screen or which apps they mean — go look, click around and gather it. You can also read the other Mac's lane-wise views in the observation, and use the read tool to inspect a specific app/window on this Mac or the other Mac.
 Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> tokens. Never output anything except the JSON object. Available tools:
 {"tool":"read","target":"<app or window name, e.g. Terminal, OpenCode, Brave Browser>"}
 {"tool":"open","app":"<app name to bring to the foreground on this Mac, e.g. Terminal>"}
@@ -492,6 +492,7 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 		lw := getSkyWindowsLocal()
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "LANE: %s\nGOAL: %s\n", lane, goal)
+		sb.WriteString(selfAwarenessText() + "\n")
 		if laneViews := laneViewsSummary(8); laneViews != "" {
 			sb.WriteString(laneViews)
 		}

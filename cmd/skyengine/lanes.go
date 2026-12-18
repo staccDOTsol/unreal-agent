@@ -186,6 +186,7 @@ func refreshLaneViews(reason string) (int, error) {
 	}
 	localWin := getSkyWindowsLocal()
 	localObs := runSkyOCR(localFull)
+	localAX := runSkyAXLocal()
 	_ = pushScreenFrameToLanes("display-1", localPNG)
 
 	var lanes []laneView
@@ -197,9 +198,14 @@ func refreshLaneViews(reason string) (int, error) {
 		if len(apps) == 0 && q == 0 && localObs.App != "" {
 			apps = []string{localObs.App}
 		}
+		// Exact accessibility text first, Vision OCR as fallback/extra.
+		texts := mergeTextLists(laneTextsFromAX(localAX, q, 8), laneOCRFromObs(localObs, q))
+		if len(texts) > 8 {
+			texts = texts[:8]
+		}
 		lanes = append(lanes, laneView{
 			ID: fmt.Sprintf("display-1-q%d", q), Screen: "display-1", Machine: "this Mac",
-			Quadrant: q, Label: labels[q], Apps: apps, OCR: laneOCRFromObs(localObs, q), PNG: dest,
+			Quadrant: q, Label: labels[q], Apps: apps, OCR: texts, PNG: dest,
 		})
 	}
 
@@ -211,13 +217,18 @@ func refreshLaneViews(reason string) (int, error) {
 		screenID := "remote-" + p.Alias
 		_ = pushScreenFrameToLanes(screenID, p.PNG)
 		wi, _ := getSkyWindowsPeer(home, p.Alias)
+		peerAX := runSkyAXPeer(home, p.Alias)
 		for q := 0; q < 4; q++ {
 			dest := fmt.Sprintf("%s/%s-q%d.png", lanesDir, screenID, q)
 			_, _ = cropQuadrantPNG(p.PNG, q, dest)
+			texts := mergeTextLists(laneTextsFromAX(peerAX, q, 8), laneOCRFromObs(p.Obs, q))
+			if len(texts) > 8 {
+				texts = texts[:8]
+			}
 			lanes = append(lanes, laneView{
 				ID: fmt.Sprintf("%s-q%d", screenID, q), Screen: screenID, Machine: p.Alias,
 				Quadrant: q, Label: labels[q], Apps: laneAppsFromWindows(wi, q),
-				OCR: laneOCRFromObs(p.Obs, q), PNG: dest,
+				OCR: texts, PNG: dest,
 			})
 		}
 	}
@@ -227,7 +238,7 @@ func refreshLaneViews(reason string) (int, error) {
 	laneViewsMu.Lock()
 	laneViewsSnap = snap
 	laneViewsMu.Unlock()
-	logf(`{"lane_views":true,"reason":%q,"lanes":%d,"peers":%d,"ms":%d}`, reason, len(lanes), len(peers), time.Since(t0).Milliseconds())
+	logf(`{"lane_views":true,"reason":%q,"lanes":%d,"peers":%d,"ax_apps":%d,"ms":%d}`, reason, len(lanes), len(peers), len(localAX.Apps), time.Since(t0).Milliseconds())
 	return len(lanes), nil
 }
 
@@ -285,11 +296,15 @@ func agentReadTarget(home, target string) string {
 		return "No target given."
 	}
 	var parts []string
+	localAX := runSkyAXLocal()
+	if axTexts := axTextsForTarget(localAX, target, 8); len(axTexts) > 0 {
+		parts = append(parts, "this Mac "+target+" (accessibility text): "+strings.Join(axTexts, " | "))
+	}
 	if win, obs, found := observeLocalWindow(target); found {
 		if win.HiddenBehind != "" {
 			parts = append(parts, "this Mac "+win.App+" is hidden behind "+win.HiddenBehind)
 		} else {
-			parts = append(parts, "this Mac "+win.App+": "+briefObs(obs))
+			parts = append(parts, "this Mac "+win.App+" (window OCR): "+briefObs(obs))
 		}
 	}
 	topoMu.RLock()
