@@ -282,6 +282,10 @@ Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> 
 {"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
 {"tool":"label","x":<int>,"y":<int>,"text":"<short>"} {"tool":"fill","color":"red"}
 {"tool":"angle","degrees":<int -360..360>}
+{"tool":"move","x":<int>,"y":<int>,"speed":<optional desktop pts/s>}
+{"tool":"hotkey","name":"<symbolic hotkey name, e.g. spotlight>"}
+{"tool":"polyline","points":["x,y","x,y",...],"color":"red","width":6}
+{"tool":"canvas","canvas_id":"<id>","title":"<title>","origin":[<x>,<y>]}
 {"tool":"done","answer":"<short final reply to the user>"}
 Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.`, picW, picH)
 	history := []string{}
@@ -555,6 +559,64 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		}
 		return map[string]any{"type": "computer.angle", "degrees": degrees},
 			fmt.Sprintf("Angled cursor %d degrees.", degrees)
+	case "move":
+		x := clampInt(num("x", picW/2), 2, picW-3)
+		y := clampInt(num("y", picH/2), 2, picH-3)
+		cmd := map[string]any{"type": "computer.move", "x": x, "y": y, "absolute": true}
+		if sp := num("speed", 0); sp > 0 {
+			cmd["speed"] = sp
+		}
+		return cmd, fmt.Sprintf("Moved cursor to %d,%d.", x, y)
+	case "hotkey":
+		name := strings.ToLower(strings.TrimSpace(str("name")))
+		if name == "" {
+			name = strings.ToLower(strings.TrimSpace(str("key")))
+		}
+		if _, ok := symbolicHotkeys[name]; !ok {
+			return nil, ""
+		}
+		return map[string]any{"type": "computer.hotkey", "name": name}, "Pressed hotkey " + name + "."
+	case "polyline":
+		pts := stringList(act["points"])
+		if len(pts) < 2 {
+			return nil, ""
+		}
+		cmd := map[string]any{"type": "computer.polyline", "points": pts}
+		style := map[string]any{}
+		if c := strings.TrimSpace(str("color")); c != "" {
+			style["color"] = parseColor(strings.ToLower(c), c)
+		}
+		if w := num("width", 0); w > 0 {
+			style["width"] = w
+		}
+		if len(style) > 0 {
+			cmd["style"] = style
+		}
+		drawingID := strings.TrimSpace(str("drawing_id"))
+		if drawingID == "" {
+			drawingID = "polyline1"
+		}
+		cmd["drawing_id"] = drawingID
+		return cmd, fmt.Sprintf("Drew polyline (%d points).", len(pts))
+	case "canvas":
+		canvasID := strings.TrimSpace(str("canvas_id"))
+		if canvasID == "" {
+			canvasID = strings.TrimSpace(str("id"))
+		}
+		if canvasID == "" {
+			return nil, ""
+		}
+		cmd := map[string]any{"type": "computer.canvas", "canvas_id": canvasID}
+		if title := strings.TrimSpace(str("title")); title != "" {
+			cmd["title"] = title
+		}
+		if origin := intPoint(act["origin"]); origin != nil {
+			cmd["origin"] = origin
+		}
+		if action := strings.TrimSpace(str("action")); action != "" {
+			cmd["action"] = action
+		}
+		return cmd, "Canvas " + canvasID + "."
 	case "drawtext":
 		txt := str("text")
 		if txt == "" {
@@ -567,6 +629,61 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 			fmt.Sprintf("Drew text at %d,%d.", x, y)
 	}
 	return nil, ""
+}
+
+// symbolicHotkeys are the symbolic hotkey names extracted from the Skydive
+// binary (SkydiveSupport.SymbolicHotKey / SkydiveSettings symbolic_hotkeys).
+var symbolicHotkeys = map[string]bool{
+	"spotlight_window": true, "next_input_source": true, "previous_input_source": true,
+	"toggle_voice_over": true, "focus_status_items": true, "toggle_dock_autohide": true,
+	"character_viewer": true, "application_windows": true, "screenshot_region_to_clipboard": true,
+	"screenshot_region": true, "screenshot_to_clipboard": true, "focus_application_window": true,
+	"decrease_contrast": true, "increase_contrast": true, "toggle_zoom_smoothing": true,
+	"focus_next_control": true, "toggle_full_keyboard_access": true, "focus_floating_window": true,
+	"focus_next_window": true, "focus_menu_bar": true, "focus_dock": true, "focus_toolbar": true,
+	"toggle_zoom": true, "zoom_in": true, "zoom_out": true, "invert_screen": true, "screenshot": true,
+	"mission_control": true, "show_desktop": true, "spotlight": true, "look_up_word": true,
+	"space_left": true, "space_right": true, "help": true,
+}
+
+func stringList(v any) []string {
+	switch vals := v.(type) {
+	case []string:
+		out := make([]string, 0, len(vals))
+		for _, s := range vals {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(vals))
+		for _, item := range vals {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func intPoint(v any) []int {
+	switch vals := v.(type) {
+	case []int:
+		if len(vals) >= 2 {
+			return []int{vals[0], vals[1]}
+		}
+	case []any:
+		if len(vals) >= 2 {
+			x, ok1 := vals[0].(float64)
+			y, ok2 := vals[1].(float64)
+			if ok1 && ok2 {
+				return []int{int(x), int(y)}
+			}
+		}
+	}
+	return nil
 }
 
 func clampInt(v, lo, hi int) int {

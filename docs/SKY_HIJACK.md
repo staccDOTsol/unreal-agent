@@ -115,15 +115,15 @@ WebRTC peer, and drives the app's data channel protocol directly.
   launcher starts session (presses "Speak to Skydive" if idle)
 - real UI type + Enter -> input.text.append -> input.accepted -> answer -> inspect -> ink
   clear/text1/pen -> label -> tts_sent
-- feature suite in same turn (36 checks, ~2-4 s):
+- feature suite in same turn (40 checks, ~2-4 s):
   - fresh (11): clear, pen, text1, eraser, selection, task.activate/dismiss/finish
     (executor env errors ok), confirm.cancel, canvas.list, inspect (inspection_pending ok)
-  - stale wire-valid (22): press(char/key), click, double click (count:2), text, styled ink,
+  - stale wire-valid (26): press(char/key), click, double click (count:2), text, styled ink,
     rect, sleep, wait, scroll, drag, angle, label, fill, box, line, platter, circle, arc,
-    release, stop, hangup
+    release, stop, hangup, plus statically inferred move/hotkey/polyline/canvas candidates
   - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
 - assertions over dc/engine logs + reports -> uat_report.json (last live run before the
-  wire-matrix expansion: 22/22; the suite now defines 36 checks).
+  wire-matrix expansion: 22/22; the suite now defines 40 checks).
 
 ## Computer use (agent-in-the-loop + prompt-routed agent)
 
@@ -136,8 +136,9 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
 - `divebar cu click X Y [right|middle|double]`, `dblclick`, `rightclick`, `type`, `press`,
   `draw`, `drawtext`, `erase`, `clear`, `inspect`, `sleep`, `scroll [dy] [dx]`,
   `drag x1 y1 x2 y2 [button]`, `label x y <text>`, `fill [color]`, `angle <degrees>`,
-  `wait <ts>`, `release`, `stop`, `hangup`, `canvaslist`, `confirmcancel`,
-  `task <activate|dismiss|finish> <id>`, `act <json>`, `agent <goal>`, `raw <json>` →
+  `move <x> <y> [speed]`, `hotkey <symbolic>`, `polyline x1,y1 x2,y2 ... [color]`,
+  `canvas <id> [title]`, `wait <ts>`, `release`, `stop`, `hangup`, `canvaslist`,
+  `confirmcancel`, `task <activate|dismiss|finish> <id>`, `act <json>`, `agent <goal>`, `raw <json>` →
   executes through `computer.commands` and returns the app's
   `computer.command.results` / `client.error` feedback synchronously (`POST /act`).
   Any other wire command can be sent verbatim with `divebar cu act '{"command":{...}}'`
@@ -150,7 +151,8 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
 - Tool alphabet exposed to the agent: click(left/right/middle, count for double),
   type literal text, press key, draw ink shapes/text, ink, erase/clear, inspect,
   sleep, scroll, drag, label, fill, angle, release, stop, hangup, canvaslist,
-  confirmcancel, wait, task.activate/dismiss/finish, done. `divebar cu click X Y double`
+  confirmcancel, wait, task.activate/dismiss/finish, move, hotkey, polyline, canvas,
+  done. `divebar cu click X Y double`
   sends `count:2`; UAT includes a stale-validity check for that payload (alongside the
   validated single-click payload) so the next live run confirms it.
 
@@ -160,17 +162,19 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
 - angle: `{"type":"computer.angle","degrees":30}` (optional center/radius).
 - label: `{"type":"computer.label","at":[100,100],"text":"hi"}` (optional style{color,width}).
 - fill: from/to (+drawing_id/style); box/line/platter/circle(center+radius)/arc(center+radius+start_degrees+end_degrees) valid.
-- still no validated JSON payload: move, hotkey, canvas, polyline.
+- statically inferred from binary CodingKeys and wired as candidates (UAT checks included, live
+  confirmation pending): move `{x,y,absolute[,speed]}`, hotkey `{name}` (symbolic names),
+  polyline `{points,style,drawing_id}`, canvas `{canvas_id,title,origin,action?}`.
 
 ## Full command grammar from the app binary (coverage map)
 
 Strings in `Skydive.app/Contents/MacOS/Skydive` (26.1214.1002552) expose the app's
 text-command grammar and error constraints. Use this as the checklist for the
-remaining unvalidated JSON payloads:
+statically inferred / candidate payloads:
 
 - move: text `move X,Y [SPEED]` / `moveX,Y`; two finite coords inside the picture,
   `+`/`-` for relative offsets; speed finite ≥ 1 desktop pt/s; "Mouse move must end
-  within a display." JSON key shape not validated yet (fuzz tried x/y/at/from-to/points).
+  within a display." Wired candidate: `{x,y,absolute:true[,speed]}`.
 - hotkey: symbolic hotkeys with names `spotlight_window`, `next_input_source`,
   `previous_input_source`, `toggle_voice_over`, `focus_status_items`,
   `toggle_dock_autohide`, `character_viewer`, `application_windows`,
@@ -181,13 +185,14 @@ remaining unvalidated JSON payloads:
   `focus_toolbar`, `toggle_zoom`, `zoom_in`, `zoom_out`, `invert_screen`, `screenshot`,
   `mission_control`, `show_desktop`, `spotlight`, `look_up_word`, `space_left`,
   `space_right`, `help`. Requires `release` before symbolic hotkeys when keys/buttons
-  held; symbolic hotkeys must be enabled in Settings. JSON key shape not validated yet.
+  held; symbolic hotkeys must be enabled in Settings. Wired candidate: `{"name":"<symbolic>"}`.
 - polyline: `polyline X1,Y1 X2,Y2 ... [COLOR] [stroke COLOR] [width N] [id NAME]`;
-  at least two different points; invalid -> "Invalid Skydive polyline." JSON key
-  shape not validated yet.
+  at least two different points; invalid -> "Invalid Skydive polyline." Wired candidate:
+  `{points, style, drawing_id}`.
 - canvas: `canvas` command + bare `canvas.list`; canvases have `canvas_id`, `title`,
   `origin`; max 32 canvases ("too_many_canvases"); drawings may be ambiguous across
-  desktop and canvas unless unique `drawing_id`. JSON key shape not validated yet.
+  desktop and canvas unless unique `drawing_id`. Wired candidate:
+  `{canvas_id, title, origin, action?}`.
 - confirm / review: `confirm MILLISECONDS X,Y` with positive duration and absolute
   picture coordinates; `confirm.cancel` bare; pending review blocks other commands.
 - ink extras: tool `bg` (`bg on [COLOR]`, `bg off`), `selection` clipboard

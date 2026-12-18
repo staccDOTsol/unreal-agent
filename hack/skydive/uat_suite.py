@@ -47,6 +47,11 @@ STALE = [
     ("s_stop", {"type": "computer.stop"}),
     ("s_hangup", {"type": "computer.hangup"}),
     ("s_click_double", {"type": "computer.click", "x": 500, "y": 500, "button": "left", "count": 2}),
+    # statically inferred from binary CodingKeys (candidate payloads; stale = wire-valid)
+    ("s_move", {"type": "computer.move", "x": 500, "y": 300, "absolute": True}),
+    ("s_hotkey", {"type": "computer.hotkey", "name": "spotlight"}),
+    ("s_polyline", {"type": "computer.polyline", "points": ["100,100", "200,200"], "style": {"color": "#ff3b30", "width": 6}, "drawing_id": "PL1"}),
+    ("s_canvas", {"type": "computer.canvas", "canvas_id": "c1", "title": "Scratch", "origin": [100, 100]}),
 ]
 NEG = [
     ("n_rect_bare", {"type": "computer.rect"}, "invalid_command"),

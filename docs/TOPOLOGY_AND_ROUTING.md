@@ -131,7 +131,7 @@ to those hosts in FIFO order). Preflight reports which hosts have it live.
 
 - `bash hack/skydive/uat.sh` — full hijack E2E in ~20–24 s, fail-fast:
   engine build/restart → Skydive session → real UI prompt → input.accepted →
-  answer → ink (clear/text1/pen) → 36-check feature suite → label → TTS.
+  answer → ink (clear/text1/pen) → 40-check feature suite → label → TTS.
 - `divebar preflight --wait --json` — CLI/SSH/model smoke report.
 - `divebar topology` + lanes `/api/topology`, `/api/pick`, `/api/gov`.
 

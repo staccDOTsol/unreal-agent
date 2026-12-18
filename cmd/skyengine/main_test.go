@@ -143,6 +143,10 @@ func TestActionToCommandFullWireAlphabet(t *testing.T) {
 		{"task.activate", map[string]any{"task_id": float64(7)}, "computer.task.activate"},
 		{"task.dismiss", map[string]any{"task_id": float64(8)}, "computer.task.dismiss"},
 		{"task.finish", map[string]any{"task_id": float64(9)}, "computer.task.finish"},
+		{"move", map[string]any{"x": float64(500), "y": float64(300)}, "computer.move"},
+		{"hotkey", map[string]any{"key": "spotlight"}, "computer.hotkey"},
+		{"polyline", map[string]any{"points": []any{"100,100", "200,200"}, "color": "red", "width": float64(6)}, "computer.polyline"},
+		{"canvas", map[string]any{"canvas_id": "c1", "title": "Scratch", "origin": []any{float64(100), float64(80)}}, "computer.canvas"},
 	}
 	for _, c := range cases {
 		cmd, desc := actionToCommand(c.tool, c.act, 1024, 660)
@@ -176,6 +180,41 @@ func TestActionToCommandFullWireAlphabet(t *testing.T) {
 	cmd, _ = actionToCommand("click", map[string]any{"x": float64(50), "y": float64(60)}, 1024, 660)
 	if _, ok := cmd.(map[string]any)["count"]; ok {
 		t.Fatalf("single click should keep the validated payload shape: %#v", cmd)
+	}
+
+	move, _ := actionToCommand("move", map[string]any{"x": float64(500), "y": float64(300)}, 1024, 660)
+	mm := move.(map[string]any)
+	if mm["x"] != 500 || mm["y"] != 300 || mm["absolute"] != true {
+		t.Fatalf("move payload = %#v", mm)
+	}
+	if _, ok := mm["speed"]; ok {
+		t.Fatalf("move without speed should omit it: %#v", mm)
+	}
+	if move, _ := actionToCommand("move", map[string]any{"x": float64(500), "y": float64(300), "speed": float64(800)}, 1024, 660); move.(map[string]any)["speed"] != 800 {
+		t.Fatalf("move speed = %#v", move)
+	}
+	if cmd, _ := actionToCommand("hotkey", map[string]any{"key": "not_a_hotkey"}, 1024, 660); cmd != nil {
+		t.Fatalf("unknown hotkey should be rejected: %#v", cmd)
+	}
+	hk, _ := actionToCommand("hotkey", map[string]any{"key": "spotlight"}, 1024, 660)
+	if hk.(map[string]any)["type"] != "computer.hotkey" || hk.(map[string]any)["name"] != "spotlight" {
+		t.Fatalf("hotkey payload = %#v", hk)
+	}
+	if cmd, _ := actionToCommand("polyline", map[string]any{"points": []any{"100,100"}}, 1024, 660); cmd != nil {
+		t.Fatalf("polyline with one point should be rejected: %#v", cmd)
+	}
+	pl, _ := actionToCommand("polyline", map[string]any{"points": []any{"100,100", "200,200"}, "color": "red", "width": float64(5)}, 1024, 660)
+	plm := pl.(map[string]any)
+	if len(plm["points"].([]string)) != 2 || plm["drawing_id"] != "polyline1" || plm["style"].(map[string]any)["width"] != 5 {
+		t.Fatalf("polyline payload = %#v", plm)
+	}
+	if cmd, _ := actionToCommand("canvas", map[string]any{"title": "x"}, 1024, 660); cmd != nil {
+		t.Fatalf("canvas without canvas_id should be rejected: %#v", cmd)
+	}
+	cv, _ := actionToCommand("canvas", map[string]any{"canvas_id": "c1", "title": "Scratch", "origin": []any{float64(10), float64(20)}}, 1024, 660)
+	cvm := cv.(map[string]any)
+	if cvm["canvas_id"] != "c1" || cvm["title"] != "Scratch" || len(cvm["origin"].([]int)) != 2 {
+		t.Fatalf("canvas payload = %#v", cvm)
 	}
 }
 

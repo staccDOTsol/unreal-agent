@@ -28,7 +28,7 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		base = strings.TrimRight(v, "/")
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|middle|double] | dblclick x y | rightclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | scroll [dy] [dx] | drag x1 y1 x2 y2 [button] | label x y <text> | fill [color] | angle <degrees> | wait <ts> | release | stop | hangup | canvaslist | confirmcancel | task <activate|dismiss|finish> <id> | act <json> | agent <goal> | raw <json>")
+		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|middle|double] | dblclick x y | rightclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | scroll [dy] [dx] | drag x1 y1 x2 y2 [button] | label x y <text> | fill [color] | angle <degrees> | move <x> <y> [speed] | hotkey <symbolic> | polyline x1,y1 x2,y2 [...] [color] | canvas <id> [title] | wait <ts> | release | stop | hangup | canvaslist | confirmcancel | task <activate|dismiss|finish> <id> | act <json> | agent <goal> | raw <json>")
 		return 2
 	}
 	sub := args[0]
@@ -184,6 +184,51 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 			degrees, _ = strconv.Atoi(rest[0])
 		}
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": "angle", "tool": "angle", "degrees": degrees})
+	case "move":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "usage: divebar cu move <x> <y> [speed]")
+			return 2
+		}
+		req := map[string]any{"name": "move", "tool": "move", "x": atoi(rest[0]), "y": atoi(rest[1])}
+		if len(rest) > 2 {
+			req["speed"] = atoi(rest[2])
+		}
+		return cuAct(client, base, stdout, stderr, req)
+	case "hotkey":
+		if len(rest) == 0 {
+			fmt.Fprintln(stderr, "usage: divebar cu hotkey <symbolic-name>")
+			return 2
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "hotkey", "tool": "hotkey", "key": rest[0]})
+	case "polyline":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "usage: divebar cu polyline x1,y1 x2,y2 [x3,y3 ...] [color]")
+			return 2
+		}
+		pts := []string{}
+		color := ""
+		for _, a := range rest {
+			if strings.Contains(a, ",") {
+				pts = append(pts, a)
+			} else {
+				color = a
+			}
+		}
+		if len(pts) < 2 {
+			fmt.Fprintln(stderr, "divebar cu polyline: need at least two x,y points")
+			return 2
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "polyline", "tool": "polyline", "points": pts, "color": color})
+	case "canvas":
+		if len(rest) == 0 {
+			fmt.Fprintln(stderr, "usage: divebar cu canvas <canvas_id> [title]")
+			return 2
+		}
+		req := map[string]any{"name": "canvas", "tool": "canvas", "canvas_id": rest[0]}
+		if len(rest) > 1 {
+			req["title"] = strings.Join(rest[1:], " ")
+		}
+		return cuAct(client, base, stdout, stderr, req)
 	case "act":
 		var req map[string]any
 		if json.Unmarshal([]byte(strings.Join(rest, " ")), &req) != nil {
@@ -201,6 +246,11 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "divebar cu: unknown subcommand %q\n", sub)
 		return 2
 	}
+}
+
+func atoi(s string) int {
+	v, _ := strconv.Atoi(s)
+	return v
 }
 
 func cuAct(client *http.Client, base string, stdout, stderr io.Writer, req map[string]any) int {
