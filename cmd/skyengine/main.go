@@ -1904,11 +1904,17 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		low = strings.Join(strings.Fields(strings.ReplaceAll(low, ",", " ")), " ")
 		low = strings.Trim(low, ".!? ")
-		screenRE := regexp.MustCompile(`^(?:what(?:'s| is)? (?:on|showing on|visible on) my screen|what do you see|what can you see|read my screen|look at my screen|describe my screen|what am i looking at)$`)
-		if screenRE.MatchString(low) {
+		if isScreenQuery(low) {
 			obs := observeScreen()
 			answer = summarizeObs(obs)
-			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d", obs.App, len(obs.Items)))
+			if strings.Contains(low, "both") || strings.Contains(low, "screens") || strings.Contains(low, "macs") {
+				if obs.App == "" && len(obs.Items) == 0 {
+					answer = "I can't read either screen right now."
+				} else {
+					answer = "I can only capture this Mac's screen through Skydive right now. " + summarizeObs(obs)
+				}
+			}
+			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d both=%v", obs.App, len(obs.Items), strings.Contains(low, "both")))
 		}
 	}
 	// Deterministic "open/launch <app>": resolve against installed apps and

@@ -324,3 +324,18 @@ func TestIsNonSpeechText(t *testing.T) {
 		}
 	}
 }
+
+func TestIsScreenQuery(t *testing.T) {
+	yes := []string{"what's on my screen?", "what do you see", "can you see both my mac screens?", "summarize the word come both my screens.", "read my screen", "describe my display"}
+	for _, in := range yes {
+		if !isScreenQuery(in) {
+			t.Errorf("isScreenQuery(%q) = false; want true", in)
+		}
+	}
+	no := []string{"open screen recorder", "what's 17 times 23?", "open Claude", "close TextEdit"}
+	for _, in := range no {
+		if isScreenQuery(in) {
+			t.Errorf("isScreenQuery(%q) = true; want false", in)
+		}
+	}
+}

@@ -219,6 +219,29 @@ func screenFrameFromVideo(path string) bool {
 	return ok
 }
 
+// isScreenQuery recognizes natural screen-awareness questions including
+// "what's on my screen", "what do you see", "can you see both my mac
+// screens?", "summarize my screens", etc.
+func isScreenQuery(low string) bool {
+	l := strings.ToLower(strings.TrimSpace(low))
+	if l == "" {
+		return false
+	}
+	if strings.Contains(l, "what do you see") || strings.Contains(l, "what can you see") || strings.Contains(l, "what am i looking at") {
+		return true
+	}
+	hasScreen := strings.Contains(l, "screen") || strings.Contains(l, "display")
+	if !hasScreen {
+		return false
+	}
+	for _, verb := range []string{"what", "see", "summarize", "summary", "describe", "read", "look", "show", "tell", "both", "on my", "on the"} {
+		if strings.Contains(l, verb) {
+			return true
+		}
+	}
+	return false
+}
+
 func summarizeObs(obs screenObs) string {
 	if obs.App == "" && len(obs.Items) == 0 && len(obs.Windows) == 0 {
 		return "I can't read your screen right now."
