@@ -184,9 +184,42 @@ func refreshLaneViews(reason string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	localWin := getSkyWindowsLocal()
-	localObs := runSkyOCR(localFull)
-	localAX := runSkyAXLocal()
+	// Fan out local OCR/AX/windows + every peer's obs/AX/windows concurrently:
+	// previously sequential SSH calls made each lane refresh take ~5s.
+	topoMu.RLock()
+	nodes := append([]TopoNode(nil), topoSnapshot.Nodes...)
+	topoMu.RUnlock()
+	var aliases []string
+	for _, n := range nodes {
+		if n.Online && !n.Self {
+			aliases = append(aliases, n.Alias)
+		}
+	}
+	type peerData struct {
+		wi skyWindowsInfo
+		ax skyAXResult
+	}
+	pData := make([]peerData, len(aliases))
+	var localWin skyWindowsInfo
+	var localObs screenObs
+	var localAX skyAXResult
+	var peers []peerScreen
+	var wg sync.WaitGroup
+	wg.Add(3 + 1 + 2*len(aliases))
+	go func() { defer wg.Done(); localWin = getSkyWindowsLocal() }()
+	go func() { defer wg.Done(); localObs = runSkyOCR(localFull) }()
+	go func() { defer wg.Done(); localAX = runSkyAXLocal() }()
+	go func() { defer wg.Done(); peers = observePeerScreens(home) }()
+	for i, alias := range aliases {
+		i, alias := i, alias
+		go func() { defer wg.Done(); pData[i].wi, _ = getSkyWindowsPeer(home, alias) }()
+		go func() { defer wg.Done(); pData[i].ax = runSkyAXPeer(home, alias) }()
+	}
+	wg.Wait()
+	peerByAlias := make(map[string]peerData, len(aliases))
+	for i, alias := range aliases {
+		peerByAlias[alias] = pData[i]
+	}
 	_ = pushScreenFrameToLanes("display-1", localPNG)
 
 	var lanes []laneView
@@ -209,11 +242,10 @@ func refreshLaneViews(reason string) (int, error) {
 		})
 	}
 
-	peers := observePeerScreens(home)
 	for _, p := range peers {
 		screenID := "remote-" + p.Alias
-		wi, _ := getSkyWindowsPeer(home, p.Alias)
-		peerAX := runSkyAXPeer(home, p.Alias)
+		pd := peerByAlias[p.Alias]
+		wi, peerAX := pd.wi, pd.ax
 		havePNG := len(p.PNG) > 0
 		if havePNG {
 			_ = pushScreenFrameToLanes(screenID, p.PNG)

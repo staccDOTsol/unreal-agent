@@ -216,8 +216,10 @@ func screenFrameFromVideo(path string) bool {
 		return false
 	}
 	_ = os.Remove(path)
+	// Default threads (all cores) + 30 frames (~0.2s wall); `-threads 2`
+	// made the same decode take >3s, and 90 frames triples CPU for little gain.
 	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error",
-		"-f", "h264", "-i", src, "-an", "-threads", "2", "-vf", "scale=1600:-2", "-update", "1", "-frames:v", "90", path)
+		"-f", "h264", "-i", src, "-an", "-vf", "scale=1600:-2", "-update", "1", "-frames:v", "30", path)
 	var errBuf strings.Builder
 	cmd.Stderr = &errBuf
 	done := make(chan error, 1)
@@ -228,7 +230,7 @@ func screenFrameFromVideo(path string) bool {
 			logf(`{"screen_ffmpeg_error":%q,"bytes":%d}`, strings.TrimSpace(errBuf.String()), len(buf))
 			return false
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Second):
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
@@ -292,7 +294,7 @@ func getSkyWindowsLocal() skyWindowsInfo {
 
 func getSkyWindowsPeer(home, alias string) (skyWindowsInfo, error) {
 	var wi skyWindowsInfo
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ssh", append(sshBaseArgs(home), alias, "~/.unreal-agent/bin/skywindows")...)
 	cmd.Env = append(os.Environ(), "HOME="+home)
@@ -621,9 +623,9 @@ func observePeerScreens(home string) []peerScreen {
 		go func() {
 			defer wg.Done()
 			ps := peerScreen{Alias: n.Alias}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			args := append(sshBaseArgs(home), n.Alias, "curl -s -m 5 'http://127.0.0.1:8599/obs?png=1'")
+			args := append(sshBaseArgs(home), n.Alias, "curl -s -m 2 'http://127.0.0.1:8599/obs?png=1'")
 			cmd := exec.CommandContext(ctx, "ssh", args...)
 			cmd.Env = append(os.Environ(), "HOME="+home)
 			data, err := cmd.Output()

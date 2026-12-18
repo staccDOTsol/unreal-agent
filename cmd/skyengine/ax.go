@@ -73,7 +73,7 @@ func runSkyAXLocal() skyAXResult {
 }
 
 func runSkyAXPeer(home, alias string) skyAXResult {
-	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ssh", append(sshBaseArgs(home), alias, "~/.unreal-agent/bin/skyax")...)
 	cmd.Env = append(os.Environ(), "HOME="+home)
