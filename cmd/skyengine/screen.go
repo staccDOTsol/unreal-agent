@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"strings"
@@ -240,6 +242,94 @@ func isScreenQuery(low string) bool {
 		}
 	}
 	return false
+}
+
+// observePeerScreens fetches the latest screen OCR from peer engines' /obs
+// endpoints over SSH (works even when screencontroller lacks TCC, because each
+// peer's own Skydive app captures its screen into the engine's video decoder).
+type peerScreen struct {
+	Alias string
+	Obs   screenObs
+	Err   string
+}
+
+func observePeerScreens(home string) []peerScreen {
+	topoMu.RLock()
+	nodes := append([]TopoNode(nil), topoSnapshot.Nodes...)
+	topoMu.RUnlock()
+	var peers []TopoNode
+	for _, n := range nodes {
+		if n.Online && !n.Self {
+			peers = append(peers, n)
+		}
+	}
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]peerScreen, len(peers))
+	var wg sync.WaitGroup
+	for i, n := range peers {
+		i, n := i, n
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ps := peerScreen{Alias: n.Alias}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			args := append(sshBaseArgs(home), n.Alias, "curl -s -m 4 http://127.0.0.1:8599/obs")
+			cmd := exec.CommandContext(ctx, "ssh", args...)
+			cmd.Env = append(os.Environ(), "HOME="+home)
+			data, err := cmd.Output()
+			if err != nil {
+				ps.Err = err.Error()
+				out[i] = ps
+				return
+			}
+			var obs screenObs
+			if json.Unmarshal(data, &obs) != nil {
+				ps.Err = "bad obs json"
+				out[i] = ps
+				return
+			}
+			ps.Obs = obs
+			out[i] = ps
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+// briefObs returns a short "App: item1, item2, item3" summary for multi-screen
+// replies.
+func briefObs(obs screenObs) string {
+	seen := map[string]bool{}
+	var parts []string
+	for _, it := range obs.Items {
+		t := strings.TrimSpace(it.Text)
+		if len([]rune(t)) < 2 {
+			continue
+		}
+		if len([]rune(t)) > 32 {
+			t = string([]rune(t)[:32]) + "…"
+		}
+		k := strings.ToLower(t)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		parts = append(parts, t)
+		if len(parts) >= 3 {
+			break
+		}
+	}
+	lead := obs.App
+	if lead == "" {
+		lead = "screen"
+	}
+	if len(parts) == 0 {
+		return lead + ": no readable text"
+	}
+	return lead + ": " + strings.Join(parts, ", ")
 }
 
 func summarizeObs(obs screenObs) string {

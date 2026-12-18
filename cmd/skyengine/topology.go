@@ -253,6 +253,7 @@ func discoverTopology(home string) {
 		mirrors = prevMirrors
 	}
 	topoMu.Lock()
+	topoSnapshot = snap
 	topoMirrors = mirrors
 	topoUpdated = time.Now()
 	prevAlias := audioFallbackAlias

@@ -116,13 +116,14 @@ var suiteQueue []namedCmd
 var forcedAnswer string
 
 var (
-	audioGen    int
-	currentDC   *webrtc.DataChannel
-	micMu       sync.Mutex
-	micPackets  [][]byte
-	micBusy     bool
-	micCooldown time.Time
-	micStarted  bool
+	audioGen       int
+	currentDC      *webrtc.DataChannel
+	micMu          sync.Mutex
+	micPackets     [][]byte
+	ttsEchoPackets [][]byte
+	micBusy        bool
+	micCooldown    time.Time
+	micStarted     bool
 	// voice-activity state for utterance segmentation (continuous mic stream)
 	speechOn          bool
 	speechPackets     [][]byte
@@ -813,17 +814,21 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 						logf(`{"audio_pkt":%d,"seq":%d,"ts":%d,"mk":%v,"extflag":%v,"ext":%q,"payload_len":%d}`, audioDbgN, pkt.SequenceNumber, pkt.Timestamp, pkt.Marker, pkt.Header.Extension, extHex, len(pkt.Payload))
 					}
 					micMu.Lock()
-					// Always buffer recent speech (including while a turn is busy or
-					// briefly cooling down); only skip our own TTS echo tail.
+					cp := append([]byte(nil), pkt.Payload...)
 					if !time.Now().Before(ttsUntil) && !ttsBusy {
 						lastAudioAt = time.Now()
-						cp := append([]byte(nil), pkt.Payload...)
 						micPackets = append(micPackets, cp)
 						if len(micPackets) > 250 {
 							micPackets = micPackets[len(micPackets)-250:]
 						}
 						if speechOn && len(speechPackets) < 700 {
 							speechPackets = append(speechPackets, cp)
+						}
+					} else {
+						// Echo probe / future barge-in input while TTS plays
+						ttsEchoPackets = append(ttsEchoPackets, cp)
+						if len(ttsEchoPackets) > 250 {
+							ttsEchoPackets = ttsEchoPackets[len(ttsEchoPackets)-250:]
 						}
 					}
 					micMu.Unlock()
@@ -1203,9 +1208,6 @@ func startAdmin() {
 			http.Error(w, "no dc", 503)
 			return
 		}
-		ab, _ := json.Marshal(map[string]any{"type": "input.accepted", "event_id": "event_" + randomID(),
-			"delivery": "inference_transport", "client_event_id": "event_" + randomID()})
-		_ = dc.SendText(string(ab))
 		appendLog(dcPath, "admin prompt: "+req.Text)
 		go handlePrompt(req.Text, dc)
 		w.Header().Set("Content-Type", "application/json")
@@ -1415,6 +1417,20 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 	logf(`{"tts_start":true,"backend":%q,"synth_ms":%d,"packets":%d,"text":%q}`, backend, time.Since(t0).Milliseconds(), audioPkts, text)
 	// Audible host playback: the Skydive app's remote-audio playback never
 	// produced sound on mac1, so play the same synthesized file locally.
+	micMu.Lock()
+	ttsEchoPackets = nil
+	micMu.Unlock()
+	go func() {
+		time.Sleep(650 * time.Millisecond)
+		micMu.Lock()
+		buf := append([][]byte(nil), ttsEchoPackets...)
+		micMu.Unlock()
+		if len(buf) >= 8 {
+			if r, e := vadRMS(buf); e == nil {
+				logf(`{"tts_echo_rms":%d,"pkts":%d}`, r, len(buf))
+			}
+		}
+	}()
 	playDone := make(chan error, 1)
 	go func() {
 		err := exec.Command("afplay", "-v", "1.0", playPath).Run()
@@ -1964,15 +1980,22 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		low = strings.Trim(low, ".!? ")
 		if isScreenQuery(low) {
 			obs := observeScreen()
-			answer = summarizeObs(obs)
-			if strings.Contains(low, "both") || strings.Contains(low, "screens") || strings.Contains(low, "macs") {
-				if obs.App == "" && len(obs.Items) == 0 {
-					answer = "I can't read either screen right now."
-				} else {
-					answer = "I can only capture this Mac's screen through Skydive right now. " + summarizeObs(obs)
+			needPeers := strings.Contains(low, "both") || strings.Contains(low, "screens") || strings.Contains(low, "macs") || strings.Contains(low, "other")
+			if needPeers {
+				peers := observePeerScreens(skyHome)
+				parts := []string{"This Mac — " + briefObs(obs)}
+				for _, p := range peers {
+					if p.Err != "" {
+						parts = append(parts, p.Alias+" — unavailable")
+					} else {
+						parts = append(parts, p.Alias+" — "+briefObs(p.Obs))
+					}
 				}
+				answer = strings.Join(parts, ". ") + "."
+			} else {
+				answer = summarizeObs(obs)
 			}
-			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d both=%v", obs.App, len(obs.Items), strings.Contains(low, "both")))
+			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d both=%v", obs.App, len(obs.Items), needPeers))
 		}
 	}
 	// Deterministic "open/launch <app>": resolve against installed apps and
