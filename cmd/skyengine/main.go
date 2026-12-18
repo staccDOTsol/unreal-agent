@@ -1320,11 +1320,9 @@ func startAdmin() {
 			http.Error(w, "bad json", 400)
 			return
 		}
-		dc := waitDC(20 * time.Second)
-		if dc == nil {
-			http.Error(w, "no dc", 503)
-			return
-		}
+		// Admin UAT prompt: don't block 20s for a dead app channel; local voice
+		// now works with dc nil via skyctl fallback.
+		dc := waitDC(2 * time.Second)
 		appendLog(dcPath, "admin prompt: "+req.Text)
 		go handlePrompt(req.Text, dc)
 		w.Header().Set("Content-Type", "application/json")
