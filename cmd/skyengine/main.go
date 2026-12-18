@@ -1457,9 +1457,11 @@ func safeTTSWav(data []byte, text string) (bool, float64) {
 	}
 	dur := float64(dataSize) / float64(sr*ch*2)
 	words := len(strings.Fields(text))
-	maxDur := 1.5 + float64(max(1, words))*0.75
-	if maxDur > 10.0 {
-		maxDur = 10.0
+	// Match the TTS server guard: Soprano speaks numbers/acronyms slowly, so
+	// allow up to ~0.9s per word (capped at 20s) to avoid cutting sentences.
+	maxDur := 2.0 + float64(max(1, words))*0.9
+	if maxDur > 20.0 {
+		maxDur = 20.0
 	}
 	if dur <= 0.05 || dur > maxDur {
 		return false, dur
