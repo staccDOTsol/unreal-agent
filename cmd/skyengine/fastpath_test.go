@@ -117,3 +117,54 @@ func TestPhoneNeedsTools(t *testing.T) {
 		}
 	}
 }
+
+func TestPhoneRepairAndWorkflowIntents(t *testing.T) {
+	repairs := []string{
+		"Get Skydive functional on both Macs.",
+		"fix Skyline on this Mac",
+		"I need you to tell me what to run to get Skyline to work properly on this fucking Mac.",
+		"check status of skydive and skyphone",
+		"repair voice on both macs",
+	}
+	for _, r := range repairs {
+		if !isRepairIntent(r) {
+			t.Errorf("isRepairIntent(%q) = false, want true", r)
+		}
+	}
+	if isRepairIntent("What's on my screen right now?") {
+		t.Error("screen question should not be repair intent")
+	}
+	if isRepairIntent("Hold on, I'm just gonna fucking do this.") {
+		t.Error("rant should not be repair intent")
+	}
+	workflows := []string{
+		"Brian, take over all my fucking development workflow.",
+		"take over my dev workflow",
+		"handle this development workflow for me",
+	}
+	for _, w := range workflows {
+		if !isWorkflowTakeoverIntent(w) {
+			t.Errorf("isWorkflowTakeoverIntent(%q) = false, want true", w)
+		}
+	}
+	if isWorkflowTakeoverIntent("what's the weather") {
+		t.Error("weather should not be workflow takeover")
+	}
+	for _, a := range []string{
+		"Get Skydive functional on both Macs.",
+		"fix the build",
+		"configure the app",
+		"deploy the site",
+		"install Xcode",
+		"take over my development workflow",
+	} {
+		if !phoneNeedsTools(a) {
+			t.Errorf("phoneNeedsTools(%q) = false, want true (action)", a)
+		}
+	}
+	for _, q := range []string{"All right, fuck this shit, man.", "Hold on, I'm just gonna fucking do this.", "Okay, continue."} {
+		if phoneNeedsTools(q) {
+			t.Errorf("phoneNeedsTools(%q) = true, want false (quick)", q)
+		}
+	}
+}

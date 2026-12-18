@@ -151,7 +151,7 @@ var phoneTurnSeq atomic.Int64
 // phoneActionRE detects prompts that genuinely need the computer-use tool loop
 // (screen actions, clicking, reading a target window, opening apps, emailing,
 // etc). Conversational prompts answer in one LLM call with lane views+history.
-var phoneActionRE = regexp.MustCompile(`(?i)\b(open|launch|click|tap|type|press|hotkey|scroll|drag|move|focus|close|quit|kill|start|stop|play|pause|resume|email|send|compose|reply|call|read|inspect|look at|look through|look for|check|search|find|navigate|visit|go to|turn on|turn off|turn down|turn up|set |enable|disable|delete|remove|create|edit|write|run |execute|schedule|remind|switch to|pull up|bring up|have (?:mac|the other)|make (?:mac|the other)|click on|open up|do it|do that|go ahead)\b`)
+var phoneActionRE = regexp.MustCompile(`(?i)\b(open|launch|click|tap|type|press|hotkey|scroll|drag|move|focus|close|quit|kill|start|stop|play|pause|resume|email|send|compose|reply|call|read|inspect|look at|look through|look for|check|search|find|navigate|visit|go to|turn on|turn off|turn down|turn up|set |enable|disable|delete|remove|create|edit|write|run |execute|schedule|remind|switch to|pull up|bring up|have (?:mac|the other)|make (?:mac|the other)|click on|open up|do it|do that|go ahead|take over|fix|repair|configure|config|build|deploy|install|upgrade|update|setup|set up|implement|diagnose|troubleshoot|debug|restore|sync|ensure|get .* (?:working|functional|running|to work))\b`)
 
 var phoneOpenAdjectiveRE = regexp.MustCompile(`\b(?:are|is|currently|my)?\s*open\s+(tabs?|windows?|apps?|applications?|documents?|files?)\b|\b(?:are|is|currently)\s+open\b`)
 
@@ -205,6 +205,20 @@ func phoneAnswer(text string) string {
 		ans = a
 	} else if a, ok := tryFastSmalltalk(prompt); ok {
 		ans = a
+	} else if a, ok := runPhoneWorkflowAction(prompt, superseded); ok {
+		if superseded() {
+			logf(`{"phone_answer_superseded":true,"prompt":%q,"mode":"action","ms":%d}`, prompt, time.Since(t0).Milliseconds())
+			return ""
+		}
+		ans = a
+		mode = "action"
+	} else if a, ok := runPhoneRepairAction(prompt, superseded); ok {
+		if superseded() {
+			logf(`{"phone_answer_superseded":true,"prompt":%q,"mode":"action","ms":%d}`, prompt, time.Since(t0).Milliseconds())
+			return ""
+		}
+		ans = a
+		mode = "action"
 	}
 	// Fast conversational path: non-action prompts get ONE model call with
 	// lane views + persistent history, no multi-step tool loop.
