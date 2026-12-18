@@ -1069,6 +1069,7 @@ func startAdmin() {
 	mux.HandleFunc("/fused.json", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "/tmp/sky_fused.json")
 	})
+	mux.HandleFunc("/sim_mic", handleSimMic)
 	mux.HandleFunc("/window", func(w http.ResponseWriter, r *http.Request) {
 		name := r.URL.Query().Get("name")
 		win, obs, found := observeLocalWindow(name)
