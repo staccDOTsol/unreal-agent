@@ -2062,6 +2062,7 @@ func clearAnnotations(dc *webrtc.DataChannel) {
 }
 
 var maxMacRE = regexp.MustCompile(`(?i)\b(both|two|on|my|across|between|all)\s+max\b`)
+var spokenDotRE = regexp.MustCompile(`(?i)\s+dot\s+(com|org|net|io|ai|dev|app|co)\b`)
 var maxNounRE = regexp.MustCompile(`(?i)\bmax\s+(screens?|windows?|apps?|computers?|machines?)\b`)
 var maxsRE = regexp.MustCompile(`(?i)\bmaxs\b`)
 
@@ -2072,6 +2073,7 @@ func normalizeTranscript(text string) string {
 	s = maxMacRE.ReplaceAllString(s, "$1 Macs")
 	s = maxNounRE.ReplaceAllString(s, "Mac $1")
 	s = maxsRE.ReplaceAllString(s, "Macs")
+	s = spokenDotRE.ReplaceAllString(s, ".$1")
 	words := strings.Fields(s)
 	if len(words) > 1 {
 		// Drop immediately repeated words and repeated 2-word phrases
@@ -2119,6 +2121,50 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	answer := forcedAnswer
 	forcedAnswer = ""
 	suiteMu.Unlock()
+	// Deterministic URL opener: "open x.com", "can you open x.com",
+	// "open a new tab and go to x.com" must be instant and reliable.
+	if answer == "" && dc != nil {
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "can you ", "could you ", "would you ", "please ", "just ", "go ahead and "}
+		for changed := true; changed; {
+			changed = false
+			for _, f := range fillers {
+				if strings.HasPrefix(low, f) {
+					low = strings.TrimSpace(strings.TrimPrefix(low, f))
+					changed = true
+				}
+			}
+		}
+		low = strings.Trim(low, ".!? ")
+		domRE := regexp.MustCompile(`([a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::[0-9]+)?(?:/\S*)?)`)
+		var dom string
+		if m := regexp.MustCompile(`\b(?:go to|navigate to|visit|open)\s+(?:a\s+new\s+tab\s+(?:and\s+)?(?:go\s+to\s+|to\s+)?)?(?:https?://)?` + domRE.String()).FindStringSubmatch(low); len(m) == 3 {
+			dom = m[2]
+		}
+		if dom != "" {
+			u := "https://" + dom
+			app := "Brave Browser"
+			for _, cand := range []struct{ key, app string }{{"chrome", "Google Chrome"}, {"safari", "Safari"}, {"firefox", "Firefox"}, {"brave", "Brave Browser"}} {
+				if strings.Contains(low, cand.key) {
+					app = cand.app
+					break
+				}
+			}
+			var oerr error
+			if _, sterr := os.Stat("/Applications/" + app + ".app"); sterr == nil {
+				oerr = exec.Command("open", "-a", app, u).Run()
+				if oerr != nil {
+					oerr = exec.Command("open", u).Run()
+				}
+			} else {
+				oerr = exec.Command("open", u).Run()
+			}
+			if oerr == nil {
+				answer = "Opened " + dom + "."
+				appendLog(dcPath, "url_open: "+u+" app="+app)
+			}
+		}
+	}
 	tools, toolAnswer := planTools(prompt)
 	// Deterministic light smalltalk: short, instant, and prevents long
 	// "You're welcome! ..." replies that loop and block the mic.
