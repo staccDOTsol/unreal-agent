@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -147,6 +148,48 @@ func transcribePhoneWav(wav []byte) (string, string) {
 
 var phoneTurnSeq atomic.Int64
 
+// phoneActionRE detects prompts that genuinely need the computer-use tool loop
+// (screen actions, clicking, reading a target window, opening apps, emailing,
+// etc). Conversational prompts answer in one LLM call with lane views+history.
+var phoneActionRE = regexp.MustCompile(`(?i)\b(open|launch|click|tap|type|press|hotkey|scroll|drag|move|focus|close|quit|kill|start|stop|play|pause|resume|email|send|compose|reply|call|read|inspect|look at|look through|look for|check|search|find|navigate|visit|go to|turn on|turn off|turn down|turn up|set |enable|disable|delete|remove|create|edit|write|run |execute|schedule|remind|switch to|pull up|bring up|have (?:mac|the other)|make (?:mac|the other)|click on|open up|do it|do that|go ahead)\b`)
+
+var phoneOpenAdjectiveRE = regexp.MustCompile(`\b(?:are|is|currently|my)?\s*open\s+(tabs?|windows?|apps?|applications?|documents?|files?)\b|\b(?:are|is|currently)\s+open\b`)
+
+func phoneNeedsTools(prompt string) bool {
+	low := strings.ToLower(strings.TrimSpace(prompt))
+	if low == "" {
+		return false
+	}
+	// "my open tabs" / "what apps are open" is a question about state, not an
+	// imperative "open <app>" action.
+	low = phoneOpenAdjectiveRE.ReplaceAllString(low, " visible ")
+	return phoneActionRE.MatchString(low)
+}
+
+// buildPhoneQuickMessages prepares the single-shot conversational context:
+// persistent phone lane history + proactively organized lane views.
+func buildPhoneQuickMessages(prompt string) []map[string]string {
+	views := lanesViewsForPhone()
+	sys := fmt.Sprintf("You are SkyPhone, a fast live voice assistant controlling this two-Mac setup. Reply in ONE short spoken sentence (max 20 words), plain text only, no markdown/JSON/tool markup. Answer directly from the prior conversation and the lane-wise views below; never say you cannot see or control things when the views contain the answer.\nLane-wise views:\n%s", views)
+	conv := agentConvFor("phone")
+	hist := conv.snapshot()
+	msgs := []map[string]string{{"role": "system", "content": sys}}
+	// keep last 8 messages to stay snappy while preserving follow-up context
+	if len(hist) > 8 {
+		hist = hist[len(hist)-8:]
+	}
+	msgs = append(msgs, hist...)
+	msgs = append(msgs, map[string]string{"role": "user", "content": prompt})
+	return msgs
+}
+
+func lanesViewsForPhone() string {
+	if v := laneViewsSummary(8); strings.TrimSpace(v) != "" {
+		return v
+	}
+	return "(lane views not ready yet)"
+}
+
 func phoneAnswer(text string) string {
 	t0 := time.Now()
 	prompt := normalizeTranscript(strings.TrimSpace(text))
@@ -157,12 +200,35 @@ func phoneAnswer(text string) string {
 	superseded := func() bool { return phoneTurnSeq.Load() != gen }
 	markPhoneTurn(prompt)
 	var ans string
+	mode := "fast"
 	if a, ok := tryDeterministicOpen(prompt); ok {
 		ans = a
 	} else if a, ok := tryFastSmalltalk(prompt); ok {
 		ans = a
 	}
+	// Fast conversational path: non-action prompts get ONE model call with
+	// lane views + persistent history, no multi-step tool loop.
+	if strings.TrimSpace(ans) == "" && !phoneNeedsTools(prompt) {
+		mode = "quick"
+		msgs := buildPhoneQuickMessages(prompt)
+		reply, err := chatWithFallbackMessages(orderedChatRoutes(480, 3*time.Second, 15*time.Second), msgs, 0.2)
+		if err == nil {
+			ca := shortenSpoken(cleanAnswer(reply), 220)
+			if superseded() {
+				logf(`{"phone_answer_superseded":true,"prompt":%q,"mode":"quick","ms":%d}`, prompt, time.Since(t0).Milliseconds())
+				return ""
+			}
+			if ca != "" && !looksLikeToolJunk(ca) && !looksLikeThoughts(ca) && !looksLikeRefusal(ca) {
+				agentConvFor("phone").remember(prompt, ca)
+				ans = ca
+				logf(`{"phone_quick_answer":true,"prompt":%q,"answer":%q,"ms":%d}`, prompt, ans, time.Since(t0).Milliseconds())
+			}
+		} else {
+			logf(`{"phone_quick_error":%q}`, err.Error())
+		}
+	}
 	if strings.TrimSpace(ans) == "" {
+		mode = "agent"
 		// One agent context per lane; the phone is its own lane so phone chats do
 		// not pollute the local voice lane's context. execCUCommand falls back to
 		// direct local control immediately when no Skydive channel is live.
@@ -191,7 +257,7 @@ func phoneAnswer(text string) string {
 		ans = "Sorry, I couldn't finish that."
 	}
 	ans = shortenSpoken(cleanAnswer(ans), 220)
-	logf(`{"phone_answer":true,"prompt":%q,"answer":%q,"ms":%d}`, prompt, ans, time.Since(t0).Milliseconds())
+	logf(`{"phone_answer":true,"prompt":%q,"answer":%q,"ms":%d,"mode":%q}`, prompt, ans, time.Since(t0).Milliseconds(), mode)
 	return ans
 }
 

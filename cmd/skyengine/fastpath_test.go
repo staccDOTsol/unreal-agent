@@ -92,3 +92,28 @@ func TestListenToggle(t *testing.T) {
 		t.Fatalf("marker should be removed: %v", err)
 	}
 }
+
+func TestPhoneNeedsTools(t *testing.T) {
+	quick := []string{
+		"What is 7+7?",
+		"Okay, continue.",
+		"What's on my screen right now?",
+		"Until this works, I'll manage my ex, buddy.",
+		"Summarize my open tabs.",
+	}
+	for _, q := range quick {
+		if phoneNeedsTools(q) {
+			t.Errorf("phoneNeedsTools(%q) = true, want false (quick path)", q)
+		}
+	}
+	actions := []string{
+		"Open x.com", "click on Notifications", "scroll down", "Email me the instructions",
+		"look at my new pinned post", "read my notifications", "type hello", "close Brave",
+		"Have the other Mac email it to me.",
+	}
+	for _, a := range actions {
+		if !phoneNeedsTools(a) {
+			t.Errorf("phoneNeedsTools(%q) = false, want true (tool loop)", a)
+		}
+	}
+}
