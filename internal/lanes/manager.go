@@ -43,6 +43,8 @@ type Screen struct {
 	Kind        string    `json:"kind"` // display | virtual
 	Name        string    `json:"name"`
 	DisplayID   uint32    `json:"display_id,omitempty"`
+	X           int       `json:"x"` // global point origin for physical displays
+	Y           int       `json:"y"`
 	Width       int       `json:"width"`
 	Height      int       `json:"height"`
 	PixelWidth  int       `json:"pixel_width"`
@@ -219,6 +221,7 @@ func (manager *Manager) Sync() []Screen {
 		screen.Kind = "display"
 		screen.Name = display.Name
 		screen.DisplayID = display.ID
+		screen.X, screen.Y = display.X, display.Y
 		screen.Width, screen.Height = display.Width, display.Height
 		screen.PixelWidth, screen.PixelHeight = display.PixelWidth, display.PixelHeight
 		screen.Main = display.Main

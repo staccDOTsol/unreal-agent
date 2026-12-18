@@ -137,7 +137,8 @@ func (manager *Manager) WindowPlacements(screens []Screen) []WindowPlacement {
 		var target *Screen
 		for i := range screens {
 			s := &screens[i]
-			if s.Kind == "display" && cx >= 0 && cy >= 0 && cx < float64(s.Width) && cy < float64(s.Height) {
+			if s.Kind == "display" && cx >= float64(s.X) && cy >= float64(s.Y) &&
+				cx < float64(s.X+s.Width) && cy < float64(s.Y+s.Height) {
 				target = s
 				break
 			}
@@ -145,7 +146,7 @@ func (manager *Manager) WindowPlacements(screens []Screen) []WindowPlacement {
 		if target == nil {
 			continue
 		}
-		q := quadrantFor(*target, int(cx), int(cy), manager.quadrants)
+		q := quadrantFor(*target, int(cx)-target.X, int(cy)-target.Y, manager.quadrants)
 		out = append(out, WindowPlacement{ID: w.ID, App: w.App, Title: w.Title, X: w.X, Y: w.Y, W: w.W, H: w.H,
 			Display: target.ID, Quadrant: q, LaneID: fmt.Sprintf("%s-q%d", target.ID, q)})
 	}
@@ -234,8 +235,8 @@ func (manager *Manager) PickTurn(display string, quadrant int, x, y *int) (Lane,
 	}
 	if have {
 		for _, s := range screens {
-			if s.Kind == "display" && s.Online && px >= 0 && py >= 0 && px < s.Width && py < s.Height {
-				return manager.laneByScreenQuadrant(s.ID, quadrantFor(s, px, py, manager.quadrants))
+			if s.Kind == "display" && s.Online && px >= s.X && py >= s.Y && px < s.X+s.Width && py < s.Y+s.Height {
+				return manager.laneByScreenQuadrant(s.ID, quadrantFor(s, px-s.X, py-s.Y, manager.quadrants))
 			}
 		}
 	}

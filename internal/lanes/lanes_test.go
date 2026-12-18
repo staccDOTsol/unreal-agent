@@ -311,6 +311,35 @@ func TestStartRoutedTurnLookDoesNotLockWriter(t *testing.T) {
 	t.Fatal("look turn did not complete")
 }
 
+func TestMultiDisplayGlobalCoordinates(t *testing.T) {
+	displays := []Display{
+		{ID: 1, Name: "Main", X: 0, Y: 0, Width: 1000, Height: 500, PixelWidth: 1000, PixelHeight: 500, Main: true, Online: true},
+		{ID: 2, Name: "Side", X: 1000, Y: 0, Width: 800, Height: 600, PixelWidth: 800, PixelHeight: 600, Online: true},
+	}
+	m := NewManager(Options{
+		Home: t.TempDir(), Screens: fakeScreens{displays: displays, frame: makePNG(t, 10, 10), perm: true},
+		GatewayURL: "http://127.0.0.1:1/v1", Quadrants: 4,
+	})
+	if len(m.Lanes()) != 8 {
+		t.Fatalf("lanes = %d, want 8 (2 physical displays x 4 quadrants)", len(m.Lanes()))
+	}
+	x, y := 1500, 100
+	lane, err := m.PickTurn("", 0, &x, &y)
+	if err != nil || lane.ID != "display-2-q1" {
+		t.Fatalf("secondary display point pick = %v %v", lane.ID, err)
+	}
+	script := filepath.Join(t.TempDir(), "skywindows")
+	body := `{"windows":[{"id":9,"app":"Xcode","title":"side","x":1100,"y":250,"w":100,"h":100}]}`
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat <<'EOF'\n"+body+"\nEOF\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SKY_WINDOWS_BIN", script)
+	wp := m.WindowPlacements(m.Screens())
+	if len(wp) != 1 || wp[0].Display != "display-2" || wp[0].Quadrant != 2 || wp[0].LaneID != "display-2-q2" {
+		t.Fatalf("secondary display window placement = %+v", wp)
+	}
+}
+
 func TestParseAssignmentsFiltersUnknownLanes(t *testing.T) {
 	lanes := []Lane{{ID: "display-1-q0"}, {ID: "display-1-q1"}}
 	reply := `{"assignments":[{"lane_id":"display-1-q0","instruction":"look"},{"lane":"display-1-q1","instruction":"draw"},{"lane_id":"nope","instruction":"x"},{"lane_id":"display-1-q0","instruction":" "}]}`
