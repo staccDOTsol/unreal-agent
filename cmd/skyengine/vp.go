@@ -8,31 +8,50 @@ import (
 	"time"
 )
 
-// VoiceProcessingIO barge-in listener. The user LaunchAgent `skyvp` (Mac1)
-// streams AEC-processed 16 kHz mono Int16 mic audio to 127.0.0.1:8798.
-// While TTS is playing, the engine watches this stream for speech that rises
-// above the echo-reduced floor: on detection it kills playback immediately
-// and transcribes the interrupting utterance from the same stream.
+// VoiceProcessingIO microphone bridge + barge-in.
+// The user LaunchAgent `skyvp` streams AEC-processed 16 kHz mono Int16 mic
+// audio to 127.0.0.1:8798. When connected it is the primary microphone for
+// normal speech AND for barge-in during TTS; if it disconnects, the app's
+// Opus mic stream takes over again.
 
 const (
-	vpSampleRate  = 16000
-	vpListenAddr  = "127.0.0.1:8798"
-	vpRingSeconds = 8
-	vpFrameLen    = 320 // 20ms
+	vpSampleRate    = 16000
+	vpListenAddr    = "127.0.0.1:8798"
+	vpFrameLen      = 320 // 20ms
+	vpPreRollMax    = vpSampleRate * 2
+	vpMaxRecSec     = 12
+	vpSilenceFrames = 22 // ~440ms
 )
 
+type vpRecMode int
+
+const (
+	vpIdle vpRecMode = iota
+	vpNormal
+	vpBarge
+)
+
+type vpWavItem struct {
+	wav       []byte
+	durMs     int64
+	rawRms    int
+	fromBarge bool
+}
+
 var (
-	vpMu         sync.Mutex
-	vpAmbient    float64 = 0.0007
-	vpEchoEMA    float64 = 0.0015
-	vpRecording  bool
-	vpRec        []int16
-	vpPreRoll    []int16
-	vpLoud       int
-	vpSilent     int
-	vpLastRMSLog time.Time
-	vpConnected  bool
-	vpActiveConn net.Conn
+	vpMu           sync.Mutex
+	vpActiveConn   net.Conn
+	vpAmbient      float64 = 0.0014
+	vpEchoEMA      float64 = 0.0015
+	vpMode         vpRecMode
+	vpRec          []int16
+	vpPreRoll      []int16
+	vpLoud         int
+	vpSilent       int
+	vpConnected    bool
+	vpLastLog      time.Time
+	vpDispatchCh   = make(chan vpWavItem, 6)
+	vpDispatchOnce sync.Once
 )
 
 func vpEncodeWAV(samples []int16) []byte {
@@ -69,7 +88,16 @@ func vpRMSFloat(samples []int16) float64 {
 	return math.Sqrt(sum / float64(len(samples)))
 }
 
+func vpConnectedActive() bool {
+	vpMu.Lock()
+	defer vpMu.Unlock()
+	return vpConnected && vpActiveConn != nil
+}
+
 func startVPIOListener() {
+	vpDispatchOnce.Do(func() {
+		go vpDispatchLoop()
+	})
 	ln, err := net.Listen("tcp", vpListenAddr)
 	if err != nil {
 		logf(`{"vp_listen_error":%q}`, err.Error())
@@ -87,10 +115,11 @@ func startVPIOListener() {
 			_ = vpActiveConn.Close()
 		}
 		vpActiveConn = conn
-		vpRemainder = nil
-		vpRecording = false
+		vpMode = vpIdle
 		vpRec = nil
+		vpPreRoll = nil
 		vpLoud = 0
+		vpSilent = 0
 		vpMu.Unlock()
 		go vpHandleConn(conn)
 	}
@@ -100,52 +129,103 @@ func vpHandleConn(conn net.Conn) {
 	defer conn.Close()
 	vpMu.Lock()
 	vpConnected = true
-	vpRecording = false
-	vpRec = nil
-	vpPreRoll = nil
-	vpH := 0.0
 	vpMu.Unlock()
 	logf(`{"vp_connected":true,"remote":%q}`, conn.RemoteAddr().String())
+	vpConnLoop(conn)
+}
+
+func byteToSamples(b []byte) []int16 {
+	out := make([]int16, len(b)/2)
+	for i := range out {
+		out[i] = int16(binary.LittleEndian.Uint16(b[i*2:]))
+	}
+	return out
+}
+
+func vpConnLoop(conn net.Conn) {
+	defer func() {
+		vpMu.Lock()
+		if vpActiveConn == conn {
+			vpConnected = false
+			vpActiveConn = nil
+			vpMode = vpIdle
+			vpRec = nil
+		}
+		vpMu.Unlock()
+		logf(`{"vp_disconnected":true,"remote":%q}`, conn.RemoteAddr().String())
+	}()
 	buf := make([]byte, 4096)
 	var carry []byte
+	frameBytes := vpFrameLen * 2
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
-			data := append(carry, buf[:n]...)
-			usable := len(data) &^ 1
-			carry = append([]byte(nil), data[usable:]...)
-			samples := make([]int16, usable/2)
-			for i := 0; i < len(samples); i++ {
-				samples[i] = int16(binary.LittleEndian.Uint16(data[i*2:]))
+			carry = append(carry, buf[:n]...)
+			for len(carry) >= frameBytes {
+				samples := byteToSamples(carry[:frameBytes])
+				carry = append([]byte(nil), carry[frameBytes:]...)
+				vpHandleFrame(samples)
 			}
-			vpH = vpProcessSamples(samples, vpH)
 		}
 		if err != nil {
-			break
+			return
 		}
 	}
-	vpMu.Lock()
-	if vpActiveConn == conn {
-		vpConnected = false
-		vpActiveConn = nil
-	}
-	vpMu.Unlock()
-	logf(`{"vp_disconnected":true,"remote":%q}`, conn.RemoteAddr().String())
 }
 
-// vpProcessSamples consumes stream samples in 20ms frames; returns remainder
-// (we keep processing whole frames via a package-local remainder slice).
-var vpRemainder []int16
-
-func vpProcessSamples(samples []int16, _ float64) float64 {
-	full := append(vpRemainder, samples...)
-	nFrames := len(full) / vpFrameLen
-	for f := 0; f < nFrames; f++ {
-		frame := full[f*vpFrameLen : (f+1)*vpFrameLen]
-		vpHandleFrame(frame)
+func vpDispatchLoop() {
+	for item := range vpDispatchCh {
+		timeout := time.Now().Add(25 * time.Second)
+		for time.Now().Before(timeout) {
+			micMu.Lock()
+			busy := micBusy || time.Now().Before(micCooldown)
+			inTTS := (ttsBusy || time.Now().Before(ttsUntil)) && !item.fromBarge
+			micMu.Unlock()
+			if !busy && !inTTS {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+		logf(`{"vp_dispatch":true,"ms":%d,"barge":%v}`, item.durMs, item.fromBarge)
+		handleUtteranceWav(item.wav, item.durMs, false, item.rawRms, 0)
 	}
-	vpRemainder = append([]int16(nil), full[nFrames*vpFrameLen:]...)
-	return 0
+}
+
+func vpQueueWav(rec []int16, fromBarge bool) {
+	cp := append([]int16(nil), rec...)
+	durMs := int64(len(cp) * 1000 / vpSampleRate)
+	rawRms := int(vpRMSFloat(cp) * 32768)
+	wav := vpEncodeWAV(cp)
+	select {
+	case vpDispatchCh <- vpWavItem{wav: wav, durMs: durMs, rawRms: rawRms, fromBarge: fromBarge}:
+	default:
+		// Drop oldest to keep the newest interrupting/follow-up utterance.
+		select {
+		case <-vpDispatchCh:
+		default:
+		}
+		select {
+		case vpDispatchCh <- vpWavItem{wav: wav, durMs: durMs, rawRms: rawRms, fromBarge: fromBarge}:
+		default:
+		}
+	}
+	logf(`{"vp_finalize":true,"ms":%d,"rms":%d,"barge":%v}`, durMs, rawRms, fromBarge)
+}
+
+func vpStartRecLocked(mode vpRecMode, includePreRoll bool) {
+	vpMode = mode
+	if includePreRoll {
+		preStart := len(vpPreRoll) - vpSampleRate*400/1000
+		if preStart < 0 {
+			preStart = 0
+		}
+		vpRec = append([]int16(nil), vpPreRoll[preStart:]...)
+	} else {
+		vpRec = nil
+	}
+	vpPreRoll = nil
+	vpLoud = 0
+	vpSilent = 0
 }
 
 func vpHandleFrame(frame []int16) {
@@ -158,85 +238,91 @@ func vpHandleFrame(frame []int16) {
 
 	vpMu.Lock()
 	defer vpMu.Unlock()
-	if !inTTS && !vpRecording {
-		// Slow ambient floor estimator when nothing is playing.
-		vpAmbient = 0.96*vpAmbient + 0.04*rms
-		// Keep a small pre-roll ring for when playback starts.
-		vpPreRoll = append(vpPreRoll, frame...)
-		maxPre := vpSampleRate * 2
-		if len(vpPreRoll) > maxPre {
-			vpPreRoll = vpPreRoll[len(vpPreRoll)-maxPre:]
+
+	// Already recording an utterance? Continue until silence regardless of TTS
+	// state (a barge kills TTS while the user is still talking).
+	if vpMode != vpIdle {
+		vpRec = append(vpRec, frame...)
+		silenceThr := 0.0012
+		if a := vpAmbient * 1.1; a > silenceThr {
+			silenceThr = a
+		}
+		if rms < silenceThr {
+			vpSilent++
+		} else {
+			vpSilent = 0
+		}
+		maxLen := vpSampleRate * vpMaxRecSec
+		shouldFinish := (vpSilent >= vpSilenceFrames && len(vpRec) >= vpSampleRate*350/1000) || len(vpRec) >= maxLen
+		if shouldFinish {
+			mode := vpMode
+			rec := append([]int16(nil), vpRec...)
+			vpMode = vpIdle
+			vpRec = nil
+			vpSilent = 0
+			go vpQueueWav(rec, mode == vpBarge)
+		} else if now.Sub(vpLastLog) > 1500*time.Millisecond {
+			vpLastLog = now
+			logf(`{"vp_rec_level":true,"mode":%d,"rms":%.4f,"rec_ms":%d}`, int(vpMode), rms, len(vpRec)*1000/vpSampleRate)
 		}
 		return
 	}
-	if busy && !vpRecording {
-		return
-	}
-	// Threshold: adaptive to the ambient floor, minimum loud enough to clear
-	// VoiceProcessingIO residual speaker echo.
-	// Learn the VoiceProcessingIO residual echo during TTS so the trigger
-	// adapts to loudness/room without false-firing on the reply itself.
-	if !vpRecording {
+
+	if inTTS {
+		// Learn VoiceProcessingIO residual echo during TTS.
 		vpEchoEMA = 0.85*vpEchoEMA + 0.15*rms
-		if now.Sub(vpLastRMSLog) > 800*time.Millisecond {
-			vpLastRMSLog = now
+		if now.Sub(vpLastLog) > 800*time.Millisecond {
+			vpLastLog = now
 			logf(`{"vp_tts_level":true,"rms":%.4f,"ambient":%.4f,"echo_ema":%.4f}`, rms, vpAmbient, vpEchoEMA)
 		}
-	}
-	thr := 0.0035
-	if a := vpAmbient*4.0 + 0.0015; a > thr {
-		thr = a
-	}
-	if e := vpEchoEMA*2.8 + 0.0020; e > thr {
-		thr = e
-	}
-	if thr > 0.03 {
-		thr = 0.03
-	}
-	if !vpRecording {
+		if busy {
+			return
+		}
+		thr := 0.0035
+		if a := vpAmbient*4.0 + 0.0015; a > thr {
+			thr = a
+		}
+		if e := vpEchoEMA*2.8 + 0.0020; e > thr {
+			thr = e
+		}
+		if thr > 0.03 {
+			thr = 0.03
+		}
 		if rms > thr {
 			vpLoud++
 		} else {
 			vpLoud = 0
 		}
 		if vpLoud >= 3 {
-			// Speech detected during TTS: kill playback now and capture.
 			interruptTTS()
-			vpRecording = true
-			preStart := len(vpPreRoll) - vpSampleRate*350/1000
-			if preStart < 0 {
-				preStart = 0
-			}
-			vpRec = append([]int16(nil), vpPreRoll[preStart:]...)
+			vpStartRecLocked(vpBarge, true)
 			vpRec = append(vpRec, frame...)
-			vpLoud = 0
-			vpSilent = 0
-			logf(`{"barge_vp_detect":true,"rms":%.4f,"ambient":%.4f,"thr":%.4f}`, rms, vpAmbient, thr)
+			logf(`{"barge_vp_detect":true,"rms":%.4f,"ambient":%.4f,"echo_ema":%.4f,"thr":%.4f}`, rms, vpAmbient, vpEchoEMA, thr)
 		}
 		return
 	}
-	vpRec = append(vpRec, frame...)
-	if rms < 0.0012 {
-		vpSilent++
+
+	// Idle: slow ambient estimator + normal speech VAD.
+	vpAmbient = 0.96*vpAmbient + 0.04*rms
+	vpPreRoll = append(vpPreRoll, frame...)
+	if len(vpPreRoll) > vpPreRollMax {
+		vpPreRoll = vpPreRoll[len(vpPreRoll)-vpPreRollMax:]
+	}
+	thr := 0.0030
+	if a := vpAmbient*2.6 + 0.0010; a > thr {
+		thr = a
+	}
+	if thr > 0.012 {
+		thr = 0.012
+	}
+	if rms > thr {
+		vpLoud++
 	} else {
-		vpSilent = 0
+		vpLoud = 0
 	}
-	maxLen := vpSampleRate * 12
-	shouldFinish := (vpSilent >= 18 && len(vpRec) >= vpSampleRate*350/1000) || len(vpRec) >= maxLen
-	if !shouldFinish {
-		if now.Sub(vpLastRMSLog) > 2*time.Second {
-			vpLastRMSLog = now
-			logf(`{"vp_barge_level":true,"rms":%.4f,"thr":%.4f,"rec_ms":%d}`, rms, thr, len(vpRec)*1000/vpSampleRate)
-		}
-		return
+	if vpLoud >= 3 && !busy {
+		vpStartRecLocked(vpNormal, true)
+		vpRec = append(vpRec, frame...)
+		logf(`{"vp_vad_start":true,"rms":%.4f,"ambient":%.4f,"thr":%.4f}`, rms, vpAmbient, thr)
 	}
-	rec := append([]int16(nil), vpRec...)
-	vpRecording = false
-	vpRec = nil
-	vpSilent = 0
-	durMs := int64(len(rec) * 1000 / vpSampleRate)
-	rawRms := int(vpRMSFloat(rec) * 32768)
-	wav := vpEncodeWAV(rec)
-	logf(`{"barge_vp_finalize":true,"samples":%d,"ms":%d,"rms":%d}`, len(rec), durMs, rawRms)
-	go handleUtteranceWav(wav, durMs, false, rawRms, 0)
 }
