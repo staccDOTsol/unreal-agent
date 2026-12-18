@@ -224,6 +224,12 @@ func (manager *Manager) Sync() []Screen {
 		screen.X, screen.Y = display.X, display.Y
 		screen.Width, screen.Height = display.Width, display.Height
 		screen.PixelWidth, screen.PixelHeight = display.PixelWidth, display.PixelHeight
+		if len(screen.frame) > 0 && screen.UpdatedAt.After(time.Now().Add(-45*time.Second)) {
+			// keep pixel dimensions of a recently pushed video frame (e.g. 1600-wide decoder output)
+			if cfg, derr := png.DecodeConfig(bytes.NewReader(screen.frame)); derr == nil && cfg.Width > 0 && cfg.Height > 0 {
+				screen.PixelWidth, screen.PixelHeight = cfg.Width, cfg.Height
+			}
+		}
 		screen.Main = display.Main
 		screen.Online = display.Online
 		nextScreens = append(nextScreens, screen)
@@ -356,8 +362,11 @@ func (manager *Manager) Screen(id string) (Screen, bool) {
 	return screen.snapshot(), true
 }
 
-// PushScreenFrame stores a full-screen PNG for a virtual display. Quadrant
-// lanes slice it automatically, and the PNG dimensions set the screen size.
+// PushScreenFrame stores a full-screen PNG for any screen (virtual, physical
+// or remote). Quadrant lanes slice it automatically: virtual screens adopt the
+// PNG dimensions, while physical/remote screens keep their point dimensions
+// and use the PNG as the pixel source (useful when OS screen capture lacks TCC
+// and frames come from the hijacked Skydive video stream instead).
 func (manager *Manager) PushScreenFrame(screenID string, frame []byte) error {
 	if len(frame) == 0 {
 		return errors.New("empty frame")
@@ -368,9 +377,6 @@ func (manager *Manager) PushScreenFrame(screenID string, frame []byte) error {
 	if !ok {
 		return fmt.Errorf("screen %s not found", screenID)
 	}
-	if screen.Kind != "virtual" {
-		return fmt.Errorf("screen %s is a physical display; frames are accepted on virtual screens", screenID)
-	}
 	config, err := png.DecodeConfig(bytes.NewReader(frame))
 	if err != nil {
 		return fmt.Errorf("frame must be PNG: %w", err)
@@ -378,10 +384,14 @@ func (manager *Manager) PushScreenFrame(screenID string, frame []byte) error {
 	screen.mu.Lock()
 	screen.frame = append([]byte(nil), frame...)
 	screen.PixelWidth, screen.PixelHeight = config.Width, config.Height
-	screen.Width, screen.Height = config.Width, config.Height
+	if screen.Kind == "virtual" {
+		screen.Width, screen.Height = config.Width, config.Height
+	}
 	screen.UpdatedAt = time.Now()
 	screen.mu.Unlock()
-	manager.Sync()
+	if screen.Kind == "virtual" {
+		manager.Sync()
+	}
 	return nil
 }
 
@@ -552,13 +562,14 @@ func (manager *Manager) frameFor(lane *Lane) ([]byte, error) {
 	}
 	var full []byte
 	var err error
-	if screen.Kind == "virtual" {
-		screen.mu.RLock()
-		full = append([]byte(nil), screen.frame...)
-		screen.mu.RUnlock()
-		if len(full) == 0 {
-			return nil, fmt.Errorf("virtual screen %s has no frame yet: POST /api/screens/%s/frame with image/png", screen.ID, screen.ID)
-		}
+	screen.mu.RLock()
+	pushed := append([]byte(nil), screen.frame...)
+	pushedFresh := len(pushed) > 0 && (screen.Kind == "virtual" || time.Since(screen.UpdatedAt) < 45*time.Second)
+	screen.mu.RUnlock()
+	if pushedFresh {
+		full = pushed
+	} else if screen.Kind == "virtual" {
+		return nil, fmt.Errorf("virtual screen %s has no frame yet: POST /api/screens/%s/frame with image/png", screen.ID, screen.ID)
 	} else if screen.Kind == "remote" {
 		full, err = remotes.CaptureScreen(context.Background(), screen.RemoteHost)
 		if err != nil {

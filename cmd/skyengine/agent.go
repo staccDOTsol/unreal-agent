@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -178,9 +179,26 @@ func chatCompletion(route chatRoute, system, user string, temperature float64) (
 }
 
 func chatWithFallback(routes []chatRoute, system, user string, temperature float64) (string, error) {
+	return chatWithFallbackMessages(routes, []map[string]string{
+		{"role": "system", "content": system},
+		{"role": "user", "content": user},
+	}, temperature)
+}
+
+func chatCompletionMessages(route chatRoute, messages []map[string]string, temperature float64) (string, error) {
+	body, _ := json.Marshal(map[string]any{
+		"model":       route.Model,
+		"messages":    messages,
+		"temperature": temperature,
+		"max_tokens":  route.MaxTokens,
+	})
+	return llmChatAt(route.Base, route.Model, body, route.Timeout)
+}
+
+func chatWithFallbackMessages(routes []chatRoute, messages []map[string]string, temperature float64) (string, error) {
 	var lastErr error
 	for _, route := range routes {
-		reply, err := chatCompletion(route, system, user, temperature)
+		reply, err := chatCompletionMessages(route, messages, temperature)
 		if err == nil && strings.TrimSpace(reply) != "" {
 			return strings.TrimSpace(reply), nil
 		}
@@ -193,6 +211,72 @@ func chatWithFallback(routes []chatRoute, system, user string, temperature float
 		lastErr = fmt.Errorf("no inference routes configured")
 	}
 	return "", lastErr
+}
+
+// agentConversation is the single persistent context for the one agent on a
+// lane (this Mac's engine). Every turn on the lane shares this context; there
+// is exactly one agent and one context per lane.
+type agentConversation struct {
+	mu      sync.Mutex
+	lane    string
+	history []map[string]string
+}
+
+const agentHistoryMessages = 16
+
+var agentConversations sync.Map
+
+func voiceLaneID() string {
+	if h := localHostShort(); h != "" {
+		return h
+	}
+	return "this-mac"
+}
+
+func agentConvFor(lane string) *agentConversation {
+	if v, ok := agentConversations.Load(lane); ok {
+		return v.(*agentConversation)
+	}
+	c := &agentConversation{lane: lane}
+	actual, _ := agentConversations.LoadOrStore(lane, c)
+	return actual.(*agentConversation)
+}
+
+func (c *agentConversation) snapshot() []map[string]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]map[string]string(nil), c.history...)
+}
+
+func (c *agentConversation) remember(prompt, answer string) {
+	prompt = strings.TrimSpace(prompt)
+	answer = strings.TrimSpace(answer)
+	if prompt == "" || answer == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.history = append(c.history,
+		map[string]string{"role": "user", "content": prompt},
+		map[string]string{"role": "assistant", "content": answer},
+	)
+	if len(c.history) > agentHistoryMessages {
+		c.history = c.history[len(c.history)-agentHistoryMessages:]
+	}
+}
+
+func (c *agentConversation) reset() {
+	c.mu.Lock()
+	c.history = nil
+	c.mu.Unlock()
+}
+
+// agentLLMWithHistory sends the lane's persistent context + current task.
+func agentLLMWithHistory(history []map[string]string, system, user string) (string, error) {
+	msgs := []map[string]string{{"role": "system", "content": system}}
+	msgs = append(msgs, history...)
+	msgs = append(msgs, map[string]string{"role": "user", "content": user})
+	return chatWithFallbackMessages(orderedChatRoutes(1100, 6*time.Second, 28*time.Second), msgs, 0.1)
 }
 
 // agentLLM is used for computer-use planning. Route order follows
@@ -337,30 +421,42 @@ func looksLikeRefusal(s string) bool {
 }
 
 func runComputerUse(goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
+	return runComputerUseLane(voiceLaneID(), goal, sendScan, maxSteps)
+}
+
+func runComputerUseLane(lane, goal string, sendScan func(name string, cmd any, stale ...bool), maxSteps int) (string, string) {
 	if maxSteps <= 0 {
 		maxSteps = 3
 	}
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(75 * time.Second)
 	picW, picH := pictureSize()
-	system := fmt.Sprintf(`You are a computer-use agent driving a Mac through tool calls on a %dx%d picture coordinate space.
+	conv := agentConvFor(lane)
+	historyMsgs := conv.snapshot()
+	home := skyHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	system := fmt.Sprintf(`You are the single computer-use agent for the %q lane on this Mac, with one persistent conversation context. You drive everything yourself: inspect the visible space, read windows, open/switch apps, click, type and scroll to gather real context before answering. Never ask the user what is on screen or which apps they mean — go look, click around and gather it. You can also read the other Mac's lane-wise views in the observation, and use the read tool to inspect a specific app/window on this Mac or the other Mac.
 Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> tokens. Never output anything except the JSON object. Available tools:
+{"tool":"read","target":"<app or window name, e.g. Terminal, OpenCode, Brave Browser>"}
+{"tool":"open","app":"<app name to bring to the foreground on this Mac, e.g. Terminal>"}
 {"tool":"click","x":<int>,"y":<int>,"button":"left|right|middle","count":1}
 {"tool":"type","text":"<literal text to type into the focused element>"}
 {"tool":"press","key":"<single character or return|tab|space|escape>"}
+{"tool":"hotkey","name":"<symbolic hotkey name, e.g. spotlight>"}
+{"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
+{"tool":"move","x":<int>,"y":<int>,"relative":<optional true for signed offsets>}
+{"tool":"sleep","ms":300}
 {"tool":"draw","shape":"box|circle|heart|line|triangle","color":"red|green|blue|yellow|cyan|magenta|white|#rrggbb","x":<int>,"y":<int>,"w":<int>,"h":<int>,"size":4..9}
 {"tool":"ink","points":["x,y","x,y",...],"color":"red","size":6}
 {"tool":"drawtext","text":"<short text>"}
-{"tool":"erase"} {"tool":"clear"} {"tool":"inspect"} {"tool":"sleep","ms":300}
-{"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
+{"tool":"erase"} {"tool":"clear"} {"tool":"inspect"}
 {"tool":"label","x":<int>,"y":<int>,"text":"<short>"} {"tool":"fill","color":"red"}
 {"tool":"angle","degrees":<int -360..360>}
-{"tool":"move","x":<int>,"y":<int>,"relative":<optional true for signed offsets>}
-{"tool":"hotkey","name":"<symbolic hotkey name, e.g. spotlight>"}
 {"tool":"polyline","points":["x,y","x,y",...],"color":"red","width":6}
 {"tool":"canvas","canvas_id":"<id>","title":"<title>","origin":[<x>,<y>]}
-{"tool":"done","answer":"<short final reply to the user>"}
-Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.
-You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotlight"}, then {"tool":"type","text":"<app name>"}, then {"tool":"press","key":"return"}. To run a shell command: open Terminal that way, then {"tool":"type","text":"<command>"}, then {"tool":"press","key":"return"}. Never claim you cannot control the computer or apps. Only output the JSON object for the NEXT single action; finish with {"tool":"done","answer":"<short result>"}.`, picW, picH)
+{"tool":"done","answer":"<one short spoken sentence, max 20 words>"}
+Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when clicking text. One action per step. The lane-wise views below already organize both Macs' visible space into quadrant lanes with apps and visible text; use read to zoom into a specific app/window when needed. Never claim you cannot control the computer or apps. Only output the JSON object for the NEXT single action; finish with {"tool":"done","answer":"<short result>"}.`, lane, picW, picH)
 	history := []string{}
 	var finalAnswers []string
 	lastTool := ""
@@ -370,15 +466,23 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 			break
 		}
 		obs := observeScreen()
+		lw := getSkyWindowsLocal()
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "GOAL: %s\n", goal)
+		fmt.Fprintf(&sb, "LANE: %s\nGOAL: %s\n", lane, goal)
+		if laneViews := laneViewsSummary(8); laneViews != "" {
+			sb.WriteString(laneViews)
+		}
 		if obs.App != "" {
-			fmt.Fprintf(&sb, "Frontmost app: %s\n", obs.App)
+			fmt.Fprintf(&sb, "Frontmost app on this Mac: %s\n", obs.App)
+		}
+		if apps := crowdApps(lw, 8); len(apps) > 0 {
+			fmt.Fprintf(&sb, "Visible apps on this Mac: %s\n", strings.Join(apps, ", "))
 		}
 		if len(obs.Windows) > 0 {
-			fmt.Fprintf(&sb, "Windows: %s\n", strings.Join(obs.Windows, " | ")[:min(len(strings.Join(obs.Windows, " | ")), 400)])
+			wl := strings.Join(obs.Windows, " | ")
+			fmt.Fprintf(&sb, "Windows: %s\n", wl[:min(len(wl), 400)])
 		}
-		fmt.Fprintf(&sb, "Picture: %dx%d. OCR items (picture x,y: text):\n", picW, picH)
+		fmt.Fprintf(&sb, "This Mac OCR items (picture x,y: text):\n")
 		n := 0
 		for _, it := range obs.Items {
 			txt := strings.TrimSpace(it.Text)
@@ -389,15 +493,17 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 			y := int(it.NY * float64(picH))
 			fmt.Fprintf(&sb, "%d,%d: %s\n", clampInt(x, 0, picW-1), clampInt(y, 0, picH-1), truncRunes(txt, 60))
 			n++
-			if n >= 50 {
+			if n >= 45 {
 				break
 			}
 		}
 		if len(history) > 0 {
-			fmt.Fprintf(&sb, "Actions so far:\n%s\n", strings.Join(history, "\n"))
-			fmt.Fprintf(&sb, "Do NOT repeat an action already listed. If the goal is achieved — or for any normal question — reply {\"tool\":\"done\",\"answer\":\"<short final reply>\"}.\n")
+			fmt.Fprintf(&sb, "Actions so far this turn:\n%s\n", strings.Join(history, "\n"))
+			fmt.Fprintf(&sb, "Do NOT repeat an action already listed. Gather missing context with read/open/click if needed; otherwise finish with {\"tool\":\"done\",\"answer\":\"<one short spoken sentence, max 20 words>\"}.\n")
+		} else if len(historyMsgs) > 0 {
+			sb.WriteString("Use the earlier conversation context for follow-ups, but verify current visible state when relevant.\n")
 		}
-		reply, err := agentLLM(system, sb.String())
+		reply, err := agentLLMWithHistory(historyMsgs, system, sb.String())
 		if err != nil {
 			history = append(history, "model error: "+err.Error())
 			break
@@ -406,7 +512,7 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 		if act == nil {
 			// model answered in prose instead of a tool call: treat as final answer
 			cleaned := cleanAnswer(reply)
-			if cleaned != "" && !looksLikeToolJunk(cleaned) && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "<｜") && !looksLikeThoughts(cleaned) {
+			if cleaned != "" && !looksLikeToolJunk(cleaned) && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "｜") && !looksLikeThoughts(cleaned) {
 				finalAnswers = append(finalAnswers, cleaned)
 				history = append(history, "final answer (prose)")
 			} else {
@@ -421,6 +527,40 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 				finalAnswers = append(finalAnswers, strings.TrimSpace(a))
 			}
 			break
+		}
+		switch tool {
+		case "read", "look":
+			target, _ := act["target"].(string)
+			if strings.TrimSpace(target) == "" {
+				target, _ = act["app"].(string)
+			}
+			res := agentReadTarget(home, target)
+			history = append(history, fmt.Sprintf("step %d: read %q -> %s", step+1, target, res))
+			lastTool = tool
+			continue
+		case "open", "focus", "launch":
+			app, _ := act["app"].(string)
+			if strings.TrimSpace(app) == "" {
+				app, _ = act["target"].(string)
+			}
+			app = strings.TrimSpace(app)
+			if app == "" {
+				history = append(history, fmt.Sprintf("step %d: open missing app name", step+1))
+				continue
+			}
+			openName := app
+			if resolved, _, _, ok := resolveAppTarget(app, 0, 0); ok {
+				openName = resolved
+			}
+			out, oerr := exec.Command("open", "-a", openName).CombinedOutput()
+			if oerr != nil {
+				history = append(history, fmt.Sprintf("step %d: open %q failed: %s", step+1, app, truncRunes(strings.TrimSpace(string(out)), 100)))
+			} else {
+				history = append(history, fmt.Sprintf("step %d: opened %s on this Mac", step+1, openName))
+				time.Sleep(650 * time.Millisecond)
+			}
+			lastTool = tool
+			continue
 		}
 		if tool == lastTool && (tool == "draw" || tool == "ink" || tool == "drawtext") {
 			// model is looping on the same draw action; treat the goal as done
@@ -445,9 +585,10 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 		}
 	}
 	joined := cleanAnswer(strings.Join(finalAnswers, " "))
-	if joined == "" || looksLikeToolJunk(joined) || len([]rune(joined)) > 420 || strings.Contains(joined, "DSML") || strings.Contains(joined, "<｜") || looksLikeThoughts(joined) {
+	if joined == "" || looksLikeToolJunk(joined) || len([]rune(joined)) > 420 || strings.Contains(joined, "DSML") || strings.Contains(joined, "｜") || looksLikeThoughts(joined) {
 		return "", strings.Join(history, " ; ")
 	}
+	conv.remember(goal, joined)
 	return joined, strings.Join(history, " ; ")
 }
 

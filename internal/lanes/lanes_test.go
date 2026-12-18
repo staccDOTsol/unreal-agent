@@ -124,8 +124,11 @@ func TestTopologyLanesPerPhysicalVirtualAndRemoteDisplay(t *testing.T) {
 
 func TestVirtualDisplayFramePushAndCrop(t *testing.T) {
 	m := newTestManager(t, 4, 1, "http://127.0.0.1:1/v1")
-	if err := m.PushScreenFrame("display-1", makePNG(t, 10, 10)); err == nil {
-		t.Fatal("expected physical display frame rejection")
+	if err := m.PushScreenFrame("display-1", makePNG(t, 1000, 500)); err != nil {
+		t.Fatalf("push physical display frame: %v", err)
+	}
+	if scr, ok := m.Screen("display-1"); !ok || !scr.HasFrame {
+		t.Fatalf("physical display should keep pushed frame: %+v", scr)
 	}
 	if err := m.PushScreenFrame("virtual-1", []byte("not a png")); err == nil {
 		t.Fatal("expected bad png rejection")

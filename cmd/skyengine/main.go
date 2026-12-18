@@ -1098,6 +1098,20 @@ func startAdmin() {
 		http.ServeFile(w, r, "/tmp/sky_fused.json")
 	})
 	mux.HandleFunc("/sim_mic", handleSimMic)
+	mux.HandleFunc("/restart", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "restarting": true})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		logf(`{"restart_requested":true}`)
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			clearAnnotations(currentDC)
+			time.Sleep(150 * time.Millisecond)
+			os.Exit(1)
+		}()
+	})
 	mux.HandleFunc("/tts_volume", func(w http.ResponseWriter, r *http.Request) {
 		v := 0.0
 		if q := r.URL.Query().Get("v"); q != "" {
@@ -1333,6 +1347,7 @@ func main() {
 		preflight.RefreshAsync(skyHome, false)
 	}
 	startTopologyDiscovery(skyHome)
+	go laneViewsLoop()
 	go startAdmin()
 	go func() {
 		ch := make(chan os.Signal, 1)
@@ -2014,6 +2029,37 @@ func clearAnnotations(dc *webrtc.DataChannel) {
 	}
 }
 
+var maxMacRE = regexp.MustCompile(`(?i)\b(both|two|on|my|across|between|all)\s+max\b`)
+var maxNounRE = regexp.MustCompile(`(?i)\bmax\s+(screens?|windows?|apps?|computers?|machines?)\b`)
+var maxsRE = regexp.MustCompile(`(?i)\bmaxs\b`)
+
+// normalizeTranscript fixes common STT homophones/repeats before routing.
+// "both Max" is almost always "both Macs" in this voice-controlled two-Mac setup.
+func normalizeTranscript(text string) string {
+	s := strings.TrimSpace(text)
+	s = maxMacRE.ReplaceAllString(s, "$1 Macs")
+	s = maxNounRE.ReplaceAllString(s, "Mac $1")
+	s = maxsRE.ReplaceAllString(s, "Macs")
+	words := strings.Fields(s)
+	if len(words) > 1 {
+		// Drop immediately repeated words and repeated 2-word phrases
+		// ("all my all my current" -> "all my current").
+		out := make([]string, 0, len(words))
+		for i := 0; i < len(words); i++ {
+			if len(out) >= 1 && strings.EqualFold(out[len(out)-1], words[i]) {
+				continue
+			}
+			if i+1 < len(words) && len(out) >= 2 && strings.EqualFold(out[len(out)-2], words[i]) && strings.EqualFold(out[len(out)-1], words[i+1]) {
+				i++
+				continue
+			}
+			out = append(out, words[i])
+		}
+		s = strings.Join(out, " ")
+	}
+	return s
+}
+
 func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	micMu.Lock()
 	if micBusy {
@@ -2024,6 +2070,8 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	micPackets = nil
 	micCooldown = time.Now().Add(250 * time.Millisecond)
 	micMu.Unlock()
+	prompt = normalizeTranscript(prompt)
+	agentDriven := os.Getenv("SKY_AGENT_OFF") != "1"
 	suiteMu.Lock()
 	extras := suiteQueue
 	suiteQueue = nil
@@ -2042,7 +2090,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	tools, toolAnswer := planTools(prompt)
 	// Deterministic light smalltalk: short, instant, and prevents long
 	// "You're welcome! ..." replies that loop and block the mic.
-	if answer == "" && dc != nil {
+	if answer == "" && dc != nil && !agentDriven {
 		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please "}
 		for changed := true; changed; {
@@ -2068,7 +2116,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// Deterministic screen query: answer straight from OCR on the frame we
 	// decoded from Skydive's video stream (no LLM round-trip, and works even
 	// when screencapture lacks TCC permission).
-	if answer == "" && dc != nil {
+	if answer == "" && dc != nil && !agentDriven {
 		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "just "}
 		for changed := true; changed; {
@@ -2184,7 +2232,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// Deterministic "open/launch <app>": resolve against installed apps and
 	// launch directly so voice commands like "just open textedit" are instant
 	// and never depend on STT/LLM wording.
-	if answer == "" && dc != nil {
+	if answer == "" && dc != nil && !agentDriven {
 		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
 		for changed := true; changed; {
@@ -2224,7 +2272,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// Verbless STT fallback: "the Claude desktop app for me, please" (the
 	// speaker's "open" clipped or dropped) -> open the named app when the
 	// phrase clearly requests an action.
-	if answer == "" && dc != nil {
+	if answer == "" && dc != nil && !agentDriven {
 		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		requestHint := strings.Contains(low, "please") || strings.Contains(low, "for me") || strings.HasSuffix(strings.TrimSpace(low), " now")
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
@@ -2266,7 +2314,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// Deterministic "close/quit <app>": resolve against installed/running apps
 	// and quit gracefully (AppleScript, killall fallback). STT may mishear
 	// "Claude" as "closed"; the app-name fuzzy matcher handles that.
-	if answer == "" && dc != nil {
+	if answer == "" && dc != nil && !agentDriven {
 		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
 		for changed := true; changed; {
@@ -2307,21 +2355,18 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			}
 		}
 	}
-	// Agentic computer use by default: every live prompt goes through the
-	// model-driven observe -> decide -> act loop (unless an answer was forced
-	// by the UAT harness, or SKY_AGENT_OFF=1).
+	// One agent, one persistent context per lane: every live prompt goes
+	// through the model-driven observe -> decide -> act loop (the agent reads
+	// windows, opens/focuses apps, clicks around to gather context and answers).
+	// Deterministic resolvers only run when SKY_AGENT_OFF=1 or an answer was
+	// forced by the admin/UAT harness.
 	wantAgent := false
 	agentPrompt := prompt
 	lowPrompt := strings.ToLower(strings.TrimSpace(prompt))
-	if answer == "" && dc != nil && os.Getenv("SKY_AGENT_OFF") != "1" {
-		// Agentic computer-use loop only for imperative / screen-directed
-		// requests. Plain questions (maths, fun facts, trivia) are answered
-		// directly by the model so they always get a real reply fast.
-		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|put on|turn on|switch to|minimize|maximize|select|focus|make|build|create|run|execute|install|compile|edit|delete|rename|save|literally|do it|go ahead|use the tool|computer use|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
-		wantAgent = actionRE.MatchString(lowPrompt)
+	if answer == "" && dc != nil && agentDriven {
+		wantAgent = true
 		if strings.HasPrefix(lowPrompt, "/agent ") {
 			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
-			wantAgent = true
 		}
 	}
 	if answer == "" && !wantAgent && len(tools) > 0 {
@@ -2347,7 +2392,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	// Deterministic "click on <target>": resolve the target against visible OCR text
 	// and windows first (fast, accurate), instead of letting the model free-pick.
-	if answer == "" && dc != nil {
+	if answer == "" && dc != nil && !agentDriven {
 		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
 		fillers := []string{"please ", "hey skydive ", "hey skydive, ", "skydive ", "skydive, ", "hey divebar ", "divebar ", "can you ", "could you ", "i want you to ", "go and ", "just "}
 		for _, f := range fillers {
@@ -2558,7 +2603,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
 		if wantAgent {
-			ans, summary := runComputerUse(agentPrompt, sendScan, 8)
+			ans, summary := runComputerUse(agentPrompt, sendScan, 10)
 			appendLog(dcPath, "agent: "+summary)
 			if strings.TrimSpace(ans) == "" {
 				// fallback to deterministic tool router if the model failed
@@ -2568,6 +2613,8 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				}
 				if fbAnswer != "" {
 					ans = fbAnswer
+				} else if ca, err := llmChat("You are divebar, a concise voice assistant. Reply in ONE short spoken sentence (max 14 words).", prompt); err == nil && strings.TrimSpace(ca) != "" {
+					ans = shortenSpoken(cleanAnswer(ca), 150)
 				} else {
 					ans = "Sorry, I couldn't finish that."
 				}
@@ -3321,6 +3368,7 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 		text = strings.TrimSpace(whisperCLIWav(wav))
 	}
 	sttMs := time.Since(t0).Milliseconds()
+	text = normalizeTranscript(text)
 	if isNonSpeechText(text) {
 		logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
 		return

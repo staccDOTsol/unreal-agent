@@ -348,3 +348,18 @@ func TestBargeAllowed(t *testing.T) {
 		t.Error("echo well above ambient (speaker bleed) / zero must not allow barge-in")
 	}
 }
+
+func TestNormalizeTranscript(t *testing.T) {
+	cases := map[string]string{
+		"Situation report all my all my current works in progress on both Max": "Situation report all my current works in progress on both Macs",
+		"what is open on Max":    "what is open on Macs",
+		"open the Max app":       "open the Mac app",
+		"check both max screens": "check both Macs screens",
+		"hello hello there":      "hello there",
+	}
+	for in, want := range cases {
+		if got := normalizeTranscript(in); got != want {
+			t.Errorf("normalizeTranscript(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
