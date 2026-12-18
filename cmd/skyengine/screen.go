@@ -10,7 +10,7 @@ import (
 	"image"
 	"image/draw"
 	"image/png"
-	"net/url"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
@@ -237,13 +237,14 @@ func screenFrameFromVideo(path string) bool {
 // ---- window-by-window + all-visible-window screen model ----
 
 type winInfo struct {
-	ID    int     `json:"id"`
-	App   string  `json:"app"`
-	Title string  `json:"title"`
-	X     float64 `json:"x"`
-	Y     float64 `json:"y"`
-	W     float64 `json:"w"`
-	H     float64 `json:"h"`
+	ID           int     `json:"id"`
+	App          string  `json:"app"`
+	Title        string  `json:"title"`
+	X            float64 `json:"x"`
+	Y            float64 `json:"y"`
+	W            float64 `json:"w"`
+	H            float64 `json:"h"`
+	HiddenBehind string  `json:"-"`
 }
 
 type screenRect struct {
@@ -344,7 +345,7 @@ func selectWindow(wi skyWindowsInfo, name string) (winInfo, bool) {
 	return wi.Windows[bestIdx], true
 }
 
-func cropWindowPNG(fullPNG []byte, win winInfo, wi skyWindowsInfo) ([]byte, bool) {
+func cropWindowPNG(fullPNG []byte, win winInfo, wi skyWindowsInfo, dest string) ([]byte, bool) {
 	im, err := png.Decode(bytes.NewReader(fullPNG))
 	if err != nil {
 		return nil, false
@@ -400,7 +401,7 @@ func cropWindowPNG(fullPNG []byte, win winInfo, wi skyWindowsInfo) ([]byte, bool
 	if png.Encode(&buf, crop) != nil {
 		return nil, false
 	}
-	_ = os.WriteFile("/tmp/sky_window.png", buf.Bytes(), 0o644)
+	_ = os.WriteFile(dest, buf.Bytes(), 0o644)
 	return buf.Bytes(), true
 }
 
@@ -414,6 +415,37 @@ func runSkyOCR(path string) screenObs {
 	return obs
 }
 
+// windowOcclusion estimates how much of win is covered by windows in front of
+// it (front-to-back z-order) and returns the first covering app name.
+func windowOcclusion(wi skyWindowsInfo, win winInfo) (float64, string) {
+	area := win.W * win.H
+	if area <= 0 {
+		return 1, ""
+	}
+	occluded := 0.0
+	first := ""
+	found := false
+	for _, f := range wi.Windows {
+		if f.ID == win.ID {
+			found = true
+			break
+		}
+		ix := math.Max(0, math.Min(win.X+win.W, f.X+f.W)-math.Max(win.X, f.X))
+		iy := math.Max(0, math.Min(win.Y+win.H, f.Y+f.H)-math.Max(win.Y, f.Y))
+		if ix*iy > 0 {
+			occluded += ix * iy
+			if first == "" && !strings.EqualFold(f.App, win.App) {
+				first = f.App
+			}
+		}
+	}
+	if !found {
+		return 1, ""
+	}
+	vis := 1 - math.Min(occluded, area)/area
+	return vis, first
+}
+
 // observeLocalWindow crops the requested window (or frontmost substantial
 // window when name is empty) from the latest local screen frame and OCRs it.
 func observeLocalWindow(name string) (winInfo, screenObs, bool) {
@@ -422,11 +454,15 @@ func observeLocalWindow(name string) (winInfo, screenObs, bool) {
 	if !ok {
 		return winInfo{}, screenObs{}, false
 	}
+	if vis, behind := windowOcclusion(wi, win); vis < 0.25 && behind != "" {
+		win.HiddenBehind = behind
+		return win, screenObs{}, true
+	}
 	fullPNG, err := os.ReadFile("/tmp/sky_cu.png")
 	if err != nil {
 		return win, screenObs{}, false
 	}
-	if _, ok := cropWindowPNG(fullPNG, win, wi); !ok {
+	if _, ok := cropWindowPNG(fullPNG, win, wi, "/tmp/sky_window.png"); !ok {
 		return win, screenObs{}, false
 	}
 	return win, runSkyOCR("/tmp/sky_window.png"), true
@@ -441,26 +477,42 @@ type peerWindowObs struct {
 }
 
 func observePeerWindow(home, alias, name string) peerWindowObs {
+	wi, err := getSkyWindowsPeer(home, alias)
+	if err != nil {
+		return peerWindowObs{Err: err.Error()}
+	}
+	win, ok := selectWindow(wi, name)
+	if !ok {
+		return peerWindowObs{}
+	}
+	if vis, behind := windowOcclusion(wi, win); vis < 0.25 && behind != "" {
+		return peerWindowObs{Found: true, App: win.App, Title: win.Title, Err: "hidden behind " + behind}
+	}
+	// fetch peer's full-screen frame (works on older peer engines: /obs?png=1)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	safe := strings.NewReplacer("'", "", "\"", "", "`", "", "$", "").Replace(name)
-	cmdStr := fmt.Sprintf("curl -s -m 5 'http://127.0.0.1:8599/window?name=%s'", url.QueryEscape(safe))
-	cmd := exec.CommandContext(ctx, "ssh", append(sshBaseArgs(home), alias, cmdStr)...)
+	cmd := exec.CommandContext(ctx, "ssh", append(sshBaseArgs(home), alias, "curl -s -m 5 'http://127.0.0.1:8599/obs?png=1'")...)
 	cmd.Env = append(os.Environ(), "HOME="+home)
 	out, err := cmd.Output()
 	if err != nil {
 		return peerWindowObs{Err: err.Error()}
 	}
-	var res struct {
-		Found bool      `json:"found"`
-		App   string    `json:"app"`
-		Title string    `json:"title"`
-		Items []ocrItem `json:"items"`
+	var payload struct {
+		PNGBase64 string `json:"png_base64"`
 	}
-	if json.Unmarshal(out, &res) != nil {
-		return peerWindowObs{Err: "bad window json"}
+	if json.Unmarshal(out, &payload) != nil || payload.PNGBase64 == "" {
+		return peerWindowObs{Err: "no peer png"}
 	}
-	return peerWindowObs{Found: res.Found, App: res.App, Title: res.Title, Items: res.Items}
+	raw, derr := base64.StdEncoding.DecodeString(payload.PNGBase64)
+	if derr != nil {
+		return peerWindowObs{Err: "bad peer png"}
+	}
+	dest := "/tmp/sky_window_" + alias + ".png"
+	if _, ok := cropWindowPNG(raw, win, wi, dest); !ok {
+		return peerWindowObs{Err: "crop failed"}
+	}
+	obs := runSkyOCR(dest)
+	return peerWindowObs{Found: true, App: win.App, Title: win.Title, Items: obs.Items}
 }
 
 // detectWindowTarget finds an explicitly mentioned app/window in a query.

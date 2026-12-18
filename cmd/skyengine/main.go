@@ -2022,12 +2022,20 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				var parts []string
 				win, wobs, found := observeLocalWindow(target)
 				if found {
-					parts = append(parts, "this Mac "+win.App+": "+briefObs(wobs))
+					if win.HiddenBehind != "" {
+						parts = append(parts, "this Mac "+win.App+" is hidden behind "+win.HiddenBehind)
+					} else {
+						parts = append(parts, "this Mac "+win.App+": "+briefObs(wobs))
+					}
 				}
 				for _, alias := range peerAliases {
 					pres := observePeerWindow(skyHome, alias, target)
 					if pres.Found {
-						parts = append(parts, alias+" "+pres.App+": "+briefObs(screenObs{App: pres.App, Items: pres.Items}))
+						if strings.HasPrefix(pres.Err, "hidden behind ") {
+							parts = append(parts, alias+" "+pres.App+" is "+pres.Err)
+						} else {
+							parts = append(parts, alias+" "+pres.App+": "+briefObs(screenObs{App: pres.App, Items: pres.Items}))
+						}
 					}
 				}
 				if len(parts) == 0 {
