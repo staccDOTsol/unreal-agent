@@ -48,11 +48,10 @@ need 40 "data channel" bash -c "curl -s --max-time 1 http://127.0.0.1:8599/statu
 need 6 "session.created" grep -q '"type":"session.created"' "$DC"
 ok "session.created"
 
-echo "== one-turn E2E suite (real UI prompt -> answer -> ink -> commands -> tts)"
-python3 "$D/uat_suite.py" || die "suite (see $D/uat_report.json)"
-
-echo "== agent-in-the-loop cu smoke (obs + click)"
-sleep 2
+echo "== agent-in-the-loop cu smoke (obs + click) on the live listening session"
+# Run before the one-turn suite: the suite ends with computer.hangup, which
+# stops the app's listening session and prevents the reconnect the cu click
+# smoke needs.
 for i in $(seq 1 25); do
   curl -s -m 1 http://127.0.0.1:8599/status | grep -q '"dc":true' && curl -s -m 1 http://127.0.0.1:8599/status | grep -q '"busy":false' && break
   sleep 0.4
@@ -61,6 +60,9 @@ done
 ok "cu obs (screenshot + OCR)"
 "$HOME/.local/bin/divebar" cu click 500 330 2>/dev/null | grep -q '"ok":true' || die "cu click failed"
 ok "cu click executed (agent-driven)"
+
+echo "== one-turn E2E suite (real UI prompt -> answer -> ink -> commands -> tts)"
+python3 "$D/uat_suite.py" || die "suite (see $D/uat_report.json)"
 
 echo "== remote ink overlay check (LAN SSH mac hosts)"
 for host in $(python3 -c "import json,os;c=json.load(open(os.path.expanduser('~/.unreal-agent/config.json')));print(' '.join(c.get('screencontroller',{}).get('hosts',[])))" 2>/dev/null); do
