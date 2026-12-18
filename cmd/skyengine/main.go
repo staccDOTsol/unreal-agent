@@ -2984,6 +2984,17 @@ func micLoop() {
 // processUtterance transcribes one complete speech segment and hands the text
 // to handlePrompt. When allowWaitDC is true (the app closed the session right
 // after the user spoke), it waits for the app's reconnect before answering.
+
+// isNonSpeechText filters whisper/STT non-speech annotations like "*thud*",
+// "(beep)", "[BLANK_AUDIO]" and empty strings.
+func isNonSpeechText(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" || strings.EqualFold(t, "[BLANK_AUDIO]") {
+		return true
+	}
+	return strings.HasPrefix(t, "(") || strings.HasPrefix(t, "[") || strings.HasPrefix(t, "*")
+}
+
 func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	if len(pkts) < 15 {
 		return
@@ -3003,7 +3014,7 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	_ = os.WriteFile("/tmp/sky_last_utt.wav", []byte(wav), 0o666)
 	rms := wavRMS([]byte(wav))
 	logf(`{"utt_debug":true,"pkts":%d,"dur_ms":%d,"raw_rms":%d,"proc_rms":%d}`, len(pkts), durMs, rawRms, rms)
-	if rms < 70 {
+	if rms < 35 {
 		logf(`{"mic_rms_low":true,"rms":%d,"pkts":%d}`, rms, len(pkts))
 		return
 	}
@@ -3021,7 +3032,7 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 		text = strings.TrimSpace(whisperCLIWav(wav))
 	}
 	sttMs := time.Since(t0).Milliseconds()
-	if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
+	if isNonSpeechText(text) {
 		logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
 		return
 	}

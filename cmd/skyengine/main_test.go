@@ -309,3 +309,18 @@ func TestCleanAppTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestIsNonSpeechText(t *testing.T) {
+	bad := []string{"", " ", "[BLANK_AUDIO]", "(beep)", "[music]", "*thud*", "*painful music*", "*sigh*"}
+	for _, in := range bad {
+		if !isNonSpeechText(in) {
+			t.Errorf("isNonSpeechText(%q) = false; want true", in)
+		}
+	}
+	good := []string{"I love you", "open Claude", "what's the capital of Japan?"}
+	for _, in := range good {
+		if isNonSpeechText(in) {
+			t.Errorf("isNonSpeechText(%q) = true; want false", in)
+		}
+	}
+}
