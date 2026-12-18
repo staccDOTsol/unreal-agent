@@ -1038,6 +1038,19 @@ func startAdmin() {
 	mux.HandleFunc("/fused.png", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "/tmp/sky_fused.png")
 	})
+	mux.HandleFunc("/fused.json", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "/tmp/sky_fused.json")
+	})
+	mux.HandleFunc("/window", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		win, obs, found := observeLocalWindow(name)
+		w.Header().Set("Content-Type", "application/json")
+		if !found {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "found": false})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "found": true, "app": win.App, "title": win.Title, "items": obs.Items})
+	})
 	mux.HandleFunc("/act", handleAct)
 	mux.HandleFunc("/agent", handleAgent)
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
@@ -1983,8 +1996,47 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		low = strings.Trim(low, ".!? ")
 		if isScreenQuery(low) {
 			obs := observeScreen()
+			localWin := getSkyWindowsLocal()
 			needPeers := strings.Contains(low, "both") || strings.Contains(low, "screens") || strings.Contains(low, "macs") || strings.Contains(low, "other")
-			if needPeers {
+			topoMu.RLock()
+			nodes := append([]TopoNode(nil), topoSnapshot.Nodes...)
+			topoMu.RUnlock()
+			var peerAliases []string
+			for _, n := range nodes {
+				if n.Online && !n.Self {
+					peerAliases = append(peerAliases, n.Alias)
+				}
+			}
+			peerWins := map[string]skyWindowsInfo{}
+			for _, alias := range peerAliases {
+				if wi, werr := getSkyWindowsPeer(skyHome, alias); werr == nil {
+					peerWins[alias] = wi
+				}
+			}
+			winLists := []skyWindowsInfo{localWin}
+			for _, wi := range peerWins {
+				winLists = append(winLists, wi)
+			}
+			target, wantWindow := detectWindowTarget(low, winLists...)
+			if wantWindow {
+				var parts []string
+				win, wobs, found := observeLocalWindow(target)
+				if found {
+					parts = append(parts, "this Mac "+win.App+": "+briefObs(wobs))
+				}
+				for _, alias := range peerAliases {
+					pres := observePeerWindow(skyHome, alias, target)
+					if pres.Found {
+						parts = append(parts, alias+" "+pres.App+": "+briefObs(screenObs{App: pres.App, Items: pres.Items}))
+					}
+				}
+				if len(parts) == 0 {
+					answer = "I couldn't find that window."
+				} else {
+					answer = "Window: " + strings.Join(parts, "; ") + "."
+				}
+				appendLog(dcPath, fmt.Sprintf("window_summary: target=%q parts=%d", target, len(parts)))
+			} else if needPeers {
 				peers := observePeerScreens(skyHome)
 				localPNG, _ := os.ReadFile("/tmp/sky_cu.png")
 				if fused, ferr := fuseScreenPNGs(localPNG, peers); ferr == nil {
@@ -1992,26 +2044,45 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				} else {
 					logf(`{"screen_fused_error":%q}`, fmt.Sprint(ferr))
 				}
+				metaPeers := map[string]any{}
+				for alias, wi := range peerWins {
+					metaPeers[alias] = map[string]any{"apps": crowdApps(wi, 8), "windows": wi.Windows, "screens": wi.Screens}
+				}
+				meta := map[string]any{
+					"at":        time.Now().Format(time.RFC3339),
+					"this_mac":  map[string]any{"apps": crowdApps(localWin, 8), "windows": localWin.Windows, "screens": localWin.Screens},
+					"peers":     metaPeers,
+					"fused_png": "/tmp/sky_fused.png",
+				}
+				if data, merr := json.MarshalIndent(meta, "", " "); merr == nil {
+					_ = os.WriteFile("/tmp/sky_fused.json", data, 0o644)
+				}
 				var parts []string
-				if obs.App != "" || len(obs.Items) > 0 {
-					parts = append(parts, "this Mac shows "+screenAppLabel(obs))
+				if apps := crowdApps(localWin, 4); len(apps) > 0 {
+					parts = append(parts, "this Mac: "+strings.Join(apps, ", "))
+				} else if obs.App != "" || len(obs.Items) > 0 {
+					parts = append(parts, "this Mac: "+screenAppLabel(obs))
 				}
 				for _, p := range peers {
 					if p.Err != "" {
 						parts = append(parts, p.Alias+" unavailable")
+					} else if wi, ok := peerWins[p.Alias]; ok {
+						if apps := crowdApps(wi, 4); len(apps) > 0 {
+							parts = append(parts, p.Alias+": "+strings.Join(apps, ", "))
+						}
 					} else if p.Obs.App != "" || len(p.Obs.Items) > 0 {
-						parts = append(parts, p.Alias+" shows "+screenAppLabel(p.Obs))
+						parts = append(parts, p.Alias+": "+screenAppLabel(p.Obs))
 					}
 				}
 				if len(parts) == 0 {
 					answer = "I can't read either screen right now."
 				} else {
-					answer = "Fused " + fmt.Sprint(len(parts)) + " screens: " + strings.Join(parts, ", ") + "."
+					answer = "Fused " + fmt.Sprint(1+len(peers)) + " screens — " + strings.Join(parts, "; ") + "."
 				}
 			} else {
 				answer = summarizeObs(obs)
 			}
-			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d both=%v", obs.App, len(obs.Items), needPeers))
+			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d both=%v window=%v", obs.App, len(obs.Items), needPeers, wantWindow))
 		}
 	}
 	// Deterministic "open/launch <app>": resolve against installed apps and

@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/draw"
 	"image/png"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -231,12 +233,281 @@ func screenFrameFromVideo(path string) bool {
 // isScreenQuery recognizes natural screen-awareness questions including
 // "what's on my screen", "what do you see", "can you see both my mac
 // screens?", "summarize my screens", etc.
+
+// ---- window-by-window + all-visible-window screen model ----
+
+type winInfo struct {
+	ID    int     `json:"id"`
+	App   string  `json:"app"`
+	Title string  `json:"title"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	W     float64 `json:"w"`
+	H     float64 `json:"h"`
+}
+
+type screenRect struct {
+	X    float64 `json:"x"`
+	Y    float64 `json:"y"`
+	W    float64 `json:"w"`
+	H    float64 `json:"h"`
+	Main bool    `json:"main"`
+}
+
+type skyWindowsInfo struct {
+	Screens []screenRect `json:"screens"`
+	Windows []winInfo    `json:"windows"`
+}
+
+func skyBin(name string) string {
+	return strings.TrimRight(skyHome, "/") + "/.unreal-agent/bin/" + name
+}
+
+func getSkyWindowsLocal() skyWindowsInfo {
+	var wi skyWindowsInfo
+	out, err := exec.Command(skyBin("skywindows")).Output()
+	if err != nil {
+		return wi
+	}
+	_ = json.Unmarshal(out, &wi)
+	return wi
+}
+
+func getSkyWindowsPeer(home, alias string) (skyWindowsInfo, error) {
+	var wi skyWindowsInfo
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ssh", append(sshBaseArgs(home), alias, "~/.unreal-agent/bin/skywindows")...)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.Output()
+	if err != nil {
+		return wi, err
+	}
+	if json.Unmarshal(out, &wi) != nil {
+		return wi, fmt.Errorf("bad skywindows json")
+	}
+	return wi, nil
+}
+
+// crowdApps returns the distinct app names of currently visible windows,
+// front-to-back.
+func crowdApps(wi skyWindowsInfo, limit int) []string {
+	seen := map[string]bool{}
+	var apps []string
+	for _, w := range wi.Windows {
+		app := strings.TrimSpace(w.App)
+		if app == "" || seen[app] {
+			continue
+		}
+		seen[app] = true
+		apps = append(apps, app)
+		if len(apps) >= limit {
+			break
+		}
+	}
+	return apps
+}
+
+func selectWindow(wi skyWindowsInfo, name string) (winInfo, bool) {
+	needle := strings.ToLower(strings.TrimSpace(name))
+	bestIdx := -1
+	bestArea := 0.0
+	for i, w := range wi.Windows {
+		area := w.W * w.H
+		if area < 120*80 {
+			continue
+		}
+		hay := strings.ToLower(w.App + " " + w.Title)
+		if needle != "" {
+			if !strings.Contains(hay, needle) {
+				continue
+			}
+			// prefer frontmost matching window (z-order is front-to-back)
+			if bestIdx == -1 {
+				bestIdx = i
+			}
+			continue
+		}
+		// no explicit target: skip the transparent Skydive overlay, pick
+		// frontmost substantial app window
+		if strings.EqualFold(strings.TrimSpace(w.App), "Skydive") {
+			continue
+		}
+		if bestIdx == -1 || area > bestArea {
+			bestIdx = i
+			bestArea = area
+		}
+	}
+	if bestIdx == -1 {
+		return winInfo{}, false
+	}
+	return wi.Windows[bestIdx], true
+}
+
+func cropWindowPNG(fullPNG []byte, win winInfo, wi skyWindowsInfo) ([]byte, bool) {
+	im, err := png.Decode(bytes.NewReader(fullPNG))
+	if err != nil {
+		return nil, false
+	}
+	b := im.Bounds()
+	imgW, imgH := float64(b.Dx()), float64(b.Dy())
+	// pick the screen containing the window center (fallback: main screen)
+	var scr screenRect
+	foundScr := false
+	wcx, wcy := win.X+win.W/2, win.Y+win.H/2
+	for _, sc := range wi.Screens {
+		if wcx >= sc.X && wcx <= sc.X+sc.W && wcy >= sc.Y && wcy <= sc.Y+sc.H {
+			scr = sc
+			foundScr = true
+			break
+		}
+	}
+	if !foundScr {
+		for _, sc := range wi.Screens {
+			if sc.Main {
+				scr = sc
+				foundScr = true
+				break
+			}
+		}
+	}
+	if !foundScr || scr.W <= 0 || scr.H <= 0 {
+		scr = screenRect{X: 0, Y: 0, W: 1728, H: 1117, Main: true}
+	}
+	sx, sy := imgW/scr.W, imgH/scr.H
+	x0 := int((win.X - scr.X) * sx)
+	y0 := int((win.Y - scr.Y) * sy)
+	x1 := int((win.X + win.W - scr.X) * sx)
+	y1 := int((win.Y + win.H - scr.Y) * sy)
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > b.Dx() {
+		x1 = b.Dx()
+	}
+	if y1 > b.Dy() {
+		y1 = b.Dy()
+	}
+	if x1-x0 < 20 || y1-y0 < 20 {
+		return nil, false
+	}
+	crop := image.NewRGBA(image.Rect(0, 0, x1-x0, y1-y0))
+	draw.Draw(crop, crop.Bounds(), im, image.Pt(b.Min.X+x0, b.Min.Y+y0), draw.Src)
+	var buf bytes.Buffer
+	if png.Encode(&buf, crop) != nil {
+		return nil, false
+	}
+	_ = os.WriteFile("/tmp/sky_window.png", buf.Bytes(), 0o644)
+	return buf.Bytes(), true
+}
+
+func runSkyOCR(path string) screenObs {
+	var obs screenObs
+	out, err := exec.Command(skyBin("skyocr"), path).Output()
+	if err != nil {
+		return obs
+	}
+	_ = json.Unmarshal(out, &obs)
+	return obs
+}
+
+// observeLocalWindow crops the requested window (or frontmost substantial
+// window when name is empty) from the latest local screen frame and OCRs it.
+func observeLocalWindow(name string) (winInfo, screenObs, bool) {
+	wi := getSkyWindowsLocal()
+	win, ok := selectWindow(wi, name)
+	if !ok {
+		return winInfo{}, screenObs{}, false
+	}
+	fullPNG, err := os.ReadFile("/tmp/sky_cu.png")
+	if err != nil {
+		return win, screenObs{}, false
+	}
+	if _, ok := cropWindowPNG(fullPNG, win, wi); !ok {
+		return win, screenObs{}, false
+	}
+	return win, runSkyOCR("/tmp/sky_window.png"), true
+}
+
+type peerWindowObs struct {
+	Found bool
+	App   string
+	Title string
+	Items []ocrItem
+	Err   string
+}
+
+func observePeerWindow(home, alias, name string) peerWindowObs {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	safe := strings.NewReplacer("'", "", "\"", "", "`", "", "$", "").Replace(name)
+	cmdStr := fmt.Sprintf("curl -s -m 5 'http://127.0.0.1:8599/window?name=%s'", url.QueryEscape(safe))
+	cmd := exec.CommandContext(ctx, "ssh", append(sshBaseArgs(home), alias, cmdStr)...)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.Output()
+	if err != nil {
+		return peerWindowObs{Err: err.Error()}
+	}
+	var res struct {
+		Found bool      `json:"found"`
+		App   string    `json:"app"`
+		Title string    `json:"title"`
+		Items []ocrItem `json:"items"`
+	}
+	if json.Unmarshal(out, &res) != nil {
+		return peerWindowObs{Err: "bad window json"}
+	}
+	return peerWindowObs{Found: res.Found, App: res.App, Title: res.Title, Items: res.Items}
+}
+
+// detectWindowTarget finds an explicitly mentioned app/window in a query.
+func detectWindowTarget(low string, lists ...skyWindowsInfo) (string, bool) {
+	wantWindow := strings.Contains(low, "window")
+	if !wantWindow && !strings.Contains(low, "app") {
+		return "", false
+	}
+	best := ""
+	for _, wi := range lists {
+		for _, w := range wi.Windows {
+			app := strings.TrimSpace(w.App)
+			if app == "" {
+				continue
+			}
+			al := strings.ToLower(app)
+			cands := []string{al}
+			for _, f := range strings.Fields(al) {
+				if len(f) >= 4 {
+					cands = append(cands, f)
+				}
+			}
+			for _, c := range cands {
+				if len(c) >= 4 && strings.Contains(low, c) && len(c) > len(best) {
+					best = app
+				}
+			}
+		}
+	}
+	if best != "" {
+		return best, true
+	}
+	if wantWindow {
+		return "", true
+	}
+	return "", false
+}
+
 func isScreenQuery(low string) bool {
 	l := strings.ToLower(strings.TrimSpace(low))
 	if l == "" {
 		return false
 	}
 	if strings.Contains(l, "what do you see") || strings.Contains(l, "what can you see") || strings.Contains(l, "what am i looking at") {
+		return true
+	}
+	if strings.Contains(l, "window") && (strings.Contains(l, "what") || strings.Contains(l, "summarize") || strings.Contains(l, "read") || strings.Contains(l, "show") || strings.Contains(l, "tell") || strings.Contains(l, "see")) {
 		return true
 	}
 	hasScreen := strings.Contains(l, "screen") || strings.Contains(l, "display")
