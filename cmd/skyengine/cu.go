@@ -357,7 +357,7 @@ func mirrorRemoteInk(cmd any) {
 	if t != "computer.ink" && t != "computer.annotations.clear" {
 		return
 	}
-	hosts := skyCfg.Screencontroller.Hosts
+	hosts := currentMirrorHosts()
 	if len(hosts) == 0 {
 		return
 	}

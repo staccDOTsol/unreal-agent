@@ -1242,6 +1242,7 @@ func main() {
 	if skyCfg.Preflight.Auto {
 		preflight.RefreshAsync(skyHome, false)
 	}
+	startTopologyDiscovery(skyHome)
 	go startAdmin()
 	go func() {
 		ch := make(chan os.Signal, 1)
@@ -2530,53 +2531,72 @@ func whisperModelPath() string {
 // mlxSTTWav transcribes via the local MLX audio server (Nemotron 3.5
 // streaming 0.6B by default): ~50ms warm latency and much better accuracy
 // than Whisper on names/numbers.
-func mlxSTTWav(wav string) (string, bool) {
+func audioServerBases() []string {
 	base := envOr("SKY_AUDIO_SERVER", "http://127.0.0.1:8180")
-	req, err := http.NewRequest(http.MethodPost, base+"/stt", strings.NewReader(wav))
-	if err != nil {
-		return "", false
+	out := []string{strings.TrimRight(base, "/")}
+	if fb := getAudioFallback(); fb != "" && fb != out[0] {
+		out = append(out, fb)
 	}
-	req.Header.Set("Content-Type", "audio/wav")
-	client := &http.Client{Timeout: 6 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", false
+	return out
+}
+
+func mlxSTTWav(wav string) (string, bool) {
+	client := &http.Client{Timeout: 4 * time.Second}
+	for _, base := range audioServerBases() {
+		req, err := http.NewRequest(http.MethodPost, base+"/stt", strings.NewReader(wav))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "audio/wav")
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			continue
+		}
+		var out struct {
+			Text string  `json:"text"`
+			Ms   float64 `json:"ms"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+		return strings.TrimSpace(out.Text), true
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	var out struct {
-		Text string  `json:"text"`
-		Ms   float64 `json:"ms"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&out) != nil {
-		return "", false
-	}
-	return strings.TrimSpace(out.Text), true
+	return "", false
 }
 
 // mlxTTSWav synthesizes speech via the local MLX TTS server (Soprano 80M).
 func mlxTTSWav(text string) ([]byte, error) {
-	base := envOr("SKY_AUDIO_SERVER", "http://127.0.0.1:8180")
 	body, _ := json.Marshal(map[string]string{"text": text})
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Post(base+"/tts", "application/json", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+	client := &http.Client{Timeout: 15 * time.Second}
+	var lastErr error
+	for _, base := range audioServerBases() {
+		resp, err := client.Post(base+"/tts", "application/json", bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, rerr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("tts status %d", resp.StatusCode)
+			continue
+		}
+		if rerr != nil || len(data) < 100 {
+			lastErr = fmt.Errorf("tts short response")
+			continue
+		}
+		return data, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("tts status %d", resp.StatusCode)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no audio servers")
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) < 100 {
-		return nil, fmt.Errorf("tts short response")
-	}
-	return data, nil
+	return nil, lastErr
 }
 
 // whisperServerWav transcribes via a persistent whisper-server (model stays
