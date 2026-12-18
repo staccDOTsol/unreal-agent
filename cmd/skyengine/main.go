@@ -3214,23 +3214,25 @@ func micLoop() {
 			continue
 		}
 
-		if speak {
-			micMu.Lock()
+		micMu.Lock()
+		if !speechOn {
+			micMu.Unlock()
+			continue
+		}
+		tooLong := time.Since(speechStartedAt) > 12*time.Second || len(speechPackets) >= 600
+		if speak && !tooLong {
 			speechSilentTicks = 0
 			micMu.Unlock()
 			continue
 		}
-
-		micMu.Lock()
-		speechSilentTicks++
-		silent := speechSilentTicks
-		if silent < 3 {
-			micMu.Unlock()
-			continue // wait ~480ms of silence so natural pauses don't clip words
-		}
-		if !speechOn {
-			micMu.Unlock()
-			continue
+		if !tooLong {
+			speechSilentTicks++
+			if speechSilentTicks < 3 {
+				micMu.Unlock()
+				continue // wait ~480ms of silence so natural pauses don't clip words
+			}
+		} else {
+			logf(`{"vad_force_finalize":true,"ms":%d,"pkts":%d}`, time.Since(speechStartedAt).Milliseconds(), len(speechPackets))
 		}
 		pkts := append([][]byte(nil), speechPackets...)
 		speechOn = false
