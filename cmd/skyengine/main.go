@@ -145,13 +145,18 @@ func bargeAllowed(echoRMS, ambientRMS int) bool {
 	return echoRMS > 0 && echoRMS <= limit
 }
 
+var ttsInterrupted atomic.Bool
+
 func interruptTTS() {
+	ttsInterrupted.Store(true)
 	playCmdMu.Lock()
 	cmd := currentPlayCmd
 	playCmdMu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+	// Also stop the user-session afplay fallback if it is the one playing.
+	_ = exec.Command("pkill", "-x", "afplay").Run()
 }
 
 var lastAudioAt time.Time
@@ -1541,20 +1546,24 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 	}()
 	playDone := make(chan error, 1)
 	volStr := fmt.Sprintf("%.3f", getTTSVolume())
+	ttsInterrupted.Store(false)
 	playCmdMu.Lock()
 	cmd := exec.Command("afplay", "-v", volStr, playPath)
 	currentPlayCmd = cmd
 	playCmdMu.Unlock()
 	go func() {
 		err := cmd.Run()
-		if err != nil {
-			// fall back to the logged-in user's audio session
-			err = exec.Command("su", "stacc", "-c", "afplay -v "+volStr+" "+playPath).Run()
+		if err != nil && !ttsInterrupted.Load() {
+			// fall back to the logged-in user's audio session (tracked so
+			// barge-in can stop it too)
+			cmd2 := exec.Command("su", "stacc", "-c", "exec afplay -v "+volStr+" "+playPath)
+			playCmdMu.Lock()
+			currentPlayCmd = cmd2
+			playCmdMu.Unlock()
+			err = cmd2.Run()
 		}
 		playCmdMu.Lock()
-		if currentPlayCmd == cmd {
-			currentPlayCmd = nil
-		}
+		currentPlayCmd = nil
 		playCmdMu.Unlock()
 		playDone <- err
 	}()
