@@ -122,8 +122,9 @@ WebRTC peer, and drives the app's data channel protocol directly.
     text, styled ink, rect, sleep, wait, scroll, drag, angle, label, fill, box, line,
     platter, circle, arc, release, stop, plus move (nested x/y coords), hotkey, polyline, canvas; `hangup` runs last because it ends the app turn/session even when stale
   - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
-- assertions over dc/engine logs + reports -> uat_report.json (last live run before the
-  wire-matrix expansion: 22/22; the suite now defines 40 checks).
+- assertions over dc/engine logs + reports -> uat_report.json. Last live run
+  (2026-12-18, mac2): suite 40/40 passed, cu obs/click smoke passed, remote ink on mac1
+  passed, OVERALL: PASS (+13s).
 
 ## Computer use (agent-in-the-loop + prompt-routed agent)
 
