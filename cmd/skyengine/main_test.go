@@ -211,16 +211,25 @@ func TestActionToCommandFullWireAlphabet(t *testing.T) {
 	}
 	pl, _ := actionToCommand("polyline", map[string]any{"points": []any{"100,100", "200,200"}, "color": "red", "width": float64(5)}, 1024, 660)
 	plm := pl.(map[string]any)
-	if len(plm["points"].([]string)) != 2 || plm["drawing_id"] != "polyline1" || plm["style"].(map[string]any)["width"] != 5 {
+	pts := plm["points"].([][]int)
+	if len(pts) != 2 || pts[0][0] != 100 || pts[1][1] != 200 || plm["drawing_id"] != "polyline1" || plm["style"].(map[string]any)["width"] != 5 {
 		t.Fatalf("polyline payload = %#v", plm)
+	}
+	// live probe winners use nested arrays
+	pl2, _ := actionToCommand("polyline", map[string]any{"points": []any{[]any{float64(100), float64(100)}, []any{float64(200), float64(200)}}}, 1024, 660)
+	if got := pl2.(map[string]any)["points"].([][]int); len(got) != 2 || got[0][0] != 100 || got[1][1] != 200 {
+		t.Fatalf("polyline array points = %#v", pl2)
 	}
 	if cmd, _ := actionToCommand("canvas", map[string]any{"title": "x"}, 1024, 660); cmd != nil {
 		t.Fatalf("canvas without canvas_id should be rejected: %#v", cmd)
 	}
 	cv, _ := actionToCommand("canvas", map[string]any{"canvas_id": "c1", "title": "Scratch", "origin": []any{float64(10), float64(20)}}, 1024, 660)
 	cvm := cv.(map[string]any)
-	if cvm["canvas_id"] != "c1" || cvm["title"] != "Scratch" || len(cvm["origin"].([]int)) != 2 {
+	if cvm["canvas_id"] != "c1" || cvm["title"] != "Scratch" || len(cvm["origin"].([]int)) != 2 || len(cvm["size"].([]int)) != 2 {
 		t.Fatalf("canvas payload = %#v", cvm)
+	}
+	if cvm["size"].([]int)[0] != 400 || cvm["size"].([]int)[1] != 300 {
+		t.Fatalf("canvas default size = %#v", cvm["size"])
 	}
 }
 

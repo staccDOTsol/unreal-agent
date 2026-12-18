@@ -579,7 +579,9 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		}
 		return map[string]any{"type": "computer.hotkey", "name": name}, "Pressed hotkey " + name + "."
 	case "polyline":
-		pts := stringList(act["points"])
+		// Live-verified: legacy polyline points are [[x,y], ...], unlike ink
+		// points which are "x,y" strings; style{color,width} + drawing_id ok.
+		pts := pointPairs(act["points"])
 		if len(pts) < 2 {
 			return nil, ""
 		}
@@ -601,6 +603,7 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		cmd["drawing_id"] = drawingID
 		return cmd, fmt.Sprintf("Drew polyline (%d points).", len(pts))
 	case "canvas":
+		// Live-verified: canvas requires canvas_id + title + origin + size.
 		canvasID := strings.TrimSpace(str("canvas_id"))
 		if canvasID == "" {
 			canvasID = strings.TrimSpace(str("id"))
@@ -608,13 +611,26 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		if canvasID == "" {
 			return nil, ""
 		}
-		cmd := map[string]any{"type": "computer.canvas", "canvas_id": canvasID}
-		if title := strings.TrimSpace(str("title")); title != "" {
-			cmd["title"] = title
+		title := strings.TrimSpace(str("title"))
+		if title == "" {
+			title = "Canvas"
 		}
-		if origin := intPoint(act["origin"]); origin != nil {
-			cmd["origin"] = origin
+		origin := intPoint(act["origin"])
+		if origin == nil {
+			origin = []int{60, 60}
 		}
+		size := intPoint(act["size"])
+		if size == nil {
+			w, h := num("w", num("width", 400)), num("h", num("height", 300))
+			if w < 80 {
+				w = 80
+			}
+			if h < 80 {
+				h = 80
+			}
+			size = []int{w, h}
+		}
+		cmd := map[string]any{"type": "computer.canvas", "canvas_id": canvasID, "title": title, "origin": origin, "size": size}
 		if action := strings.TrimSpace(str("action")); action != "" {
 			cmd["action"] = action
 		}
@@ -668,6 +684,47 @@ func stringList(v any) []string {
 		return out
 	}
 	return nil
+}
+
+// pointPairs accepts [[x,y], ...] or ["x,y", ...] and returns integer pairs.
+func pointPairs(v any) [][]int {
+	vals, ok := v.([]any)
+	if !ok {
+		if ss, ok := v.([]string); ok {
+			out := make([][]int, 0, len(ss))
+			for _, s := range ss {
+				var x, y int
+				if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d,%d", &x, &y); err == nil {
+					out = append(out, []int{x, y})
+				}
+			}
+			return out
+		}
+		return nil
+	}
+	out := make([][]int, 0, len(vals))
+	for _, item := range vals {
+		switch p := item.(type) {
+		case []any:
+			if len(p) >= 2 {
+				x, ok1 := p[0].(float64)
+				y, ok2 := p[1].(float64)
+				if ok1 && ok2 {
+					out = append(out, []int{int(x), int(y)})
+				}
+			}
+		case []int:
+			if len(p) >= 2 {
+				out = append(out, []int{p[0], p[1]})
+			}
+		case string:
+			var x, y int
+			if _, err := fmt.Sscanf(strings.TrimSpace(p), "%d,%d", &x, &y); err == nil {
+				out = append(out, []int{x, y})
+			}
+		}
+	}
+	return out
 }
 
 func intPoint(v any) []int {
