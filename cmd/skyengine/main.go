@@ -104,6 +104,7 @@ var playCmdMu sync.Mutex
 var currentPlayCmd *exec.Cmd
 var bargeInEnabled atomic.Bool
 var lastEchoRMS atomic.Int64
+var lastAmbientRMS atomic.Int64
 var ttsVolumeMu sync.RWMutex
 var ttsVolume = 1.0
 
@@ -129,14 +130,19 @@ func setTTSVolume(v float64) float64 {
 // bargeAllowed decides whether in-speech interruption is safe based on the
 // measured acoustic echo level during TTS playback (headphones/low coupling
 // allow it; built-in speakers at 1k+ RMS do not).
-func bargeAllowed(echoRMS int) bool {
-	max := 80
-	if v := strings.TrimSpace(os.Getenv("SKY_BARGE_ECHO_MAX")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			max = n
+func bargeAllowed(echoRMS, ambientRMS int) bool {
+	limit := 80
+	if ambientRMS > 0 {
+		if a := ambientRMS + 60; a > limit {
+			limit = a
 		}
 	}
-	return echoRMS > 0 && echoRMS <= max
+	if v := strings.TrimSpace(os.Getenv("SKY_BARGE_ECHO_MAX")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	return echoRMS > 0 && echoRMS <= limit
 }
 
 func interruptTTS() {
@@ -1513,7 +1519,7 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		if len(buf) >= 8 {
 			if r, e := vadRMS(buf); e == nil {
 				lastEchoRMS.Store(int64(r))
-				allowed := bargeAllowed(r)
+				allowed := bargeAllowed(r, int(lastAmbientRMS.Load()))
 				bargeInEnabled.Store(allowed)
 				logf(`{"tts_echo_rms":%d,"pkts":%d,"barge_in":%v}`, r, len(buf), allowed)
 			}
@@ -3177,6 +3183,7 @@ func micLoop() {
 
 		if !wasSpeech {
 			if !speak {
+				lastAmbientRMS.Store(int64(rms))
 				loudTicks = 0
 				idleTicks++
 				if rms > 18 {

@@ -341,10 +341,10 @@ func TestIsScreenQuery(t *testing.T) {
 }
 
 func TestBargeAllowed(t *testing.T) {
-	if !bargeAllowed(60) {
-		t.Error("very low echo should allow barge-in")
+	if !bargeAllowed(60, 0) || !bargeAllowed(88, 130) || !bargeAllowed(150, 120) {
+		t.Error("echo near ambient level (headphones/muted) should allow barge-in")
 	}
-	if bargeAllowed(120) || bargeAllowed(226) || bargeAllowed(993) || bargeAllowed(3495) || bargeAllowed(0) {
-		t.Error("echo above VAD floor / zero must not allow barge-in")
+	if bargeAllowed(226, 130) || bargeAllowed(302, 130) || bargeAllowed(993, 130) || bargeAllowed(3495, 130) || bargeAllowed(0, 0) {
+		t.Error("echo well above ambient (speaker bleed) / zero must not allow barge-in")
 	}
 }
