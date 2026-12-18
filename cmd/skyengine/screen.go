@@ -179,15 +179,26 @@ func h264OnRTP(payload []byte, marker bool) {
 }
 
 // screenFrameFromVideo decodes the latest frame in the buffered H.264 GOP to
-// path. Returns true on success.
+// path. Returns true on success. Singleflight + bounded frame count: without
+// -frames:v N, ffmpeg can spin indefinitely on a live-captured annexb GOP
+// (8s timeout each call), which stalled lane views and agent observations.
+var screenDecodeMu sync.Mutex
+
 func screenFrameFromVideo(path string) bool {
-	// fast path: persistent live decoder keeps /tmp/sky_cu_live.png fresh
-	if st, err := os.Stat("/tmp/sky_cu_live.png"); err == nil && st.Size() > 1000 && time.Since(st.ModTime()) < 4*time.Second {
-		if data, rerr := os.ReadFile("/tmp/sky_cu_live.png"); rerr == nil && len(data) > 1000 {
-			if os.WriteFile(path, data, 0o644) == nil {
-				return true
-			}
+	copyFresh := func() bool {
+		st, err := os.Stat("/tmp/sky_cu_live.png")
+		if err != nil || st.Size() <= 1000 || time.Since(st.ModTime()) >= 4*time.Second {
+			return false
 		}
+		data, rerr := os.ReadFile("/tmp/sky_cu_live.png")
+		if rerr != nil || len(data) <= 1000 {
+			return false
+		}
+		return os.WriteFile(path, data, 0o644) == nil
+	}
+	// fast path: persistent live decoder keeps /tmp/sky_cu_live.png fresh
+	if copyFresh() {
+		return true
 	}
 	h264Mu.Lock()
 	buf := append([]byte(nil), h264GOP...)
@@ -195,16 +206,18 @@ func screenFrameFromVideo(path string) bool {
 	if len(buf) < 200 {
 		return false
 	}
+	screenDecodeMu.Lock()
+	defer screenDecodeMu.Unlock()
+	if copyFresh() {
+		return true
+	}
 	src := "/tmp/sky_h264.annexb"
 	if err := os.WriteFile(src, buf, 0o644); err != nil {
 		return false
 	}
 	_ = os.Remove(path)
-	// decode all frames, overwriting the same PNG so the LAST (freshest)
-	// frame is what remains on disk. (Do NOT pass -fflags nobuffer: it makes
-	// ffmpeg emit zero frames for this stream.)
 	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error",
-		"-f", "h264", "-i", src, "-vf", "scale=1600:-2", "-update", "1", path)
+		"-f", "h264", "-i", src, "-an", "-threads", "2", "-vf", "scale=1600:-2", "-update", "1", "-frames:v", "90", path)
 	var errBuf strings.Builder
 	cmd.Stderr = &errBuf
 	done := make(chan error, 1)
@@ -215,16 +228,19 @@ func screenFrameFromVideo(path string) bool {
 			logf(`{"screen_ffmpeg_error":%q,"bytes":%d}`, strings.TrimSpace(errBuf.String()), len(buf))
 			return false
 		}
-	case <-time.After(8 * time.Second):
+	case <-time.After(3 * time.Second):
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		logf(`{"screen_ffmpeg_timeout":true,"bytes":%d}`, len(buf))
 		return false
 	}
-	st, err := os.Stat(path)
-	ok := err == nil && st.Size() > 1000
-	if !ok {
+	data, err := os.ReadFile(path)
+	ok := err == nil && len(data) > 1000
+	if ok {
+		// refresh the shared live snapshot so concurrent observers reuse it
+		_ = os.WriteFile("/tmp/sky_cu_live.png", data, 0o644)
+	} else {
 		logf(`{"screen_frame_missing":true,"bytes":%d,"stderr":%q}`, len(buf), strings.TrimSpace(errBuf.String()))
 	}
 	return ok

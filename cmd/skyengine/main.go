@@ -2078,6 +2078,8 @@ func normalizeTranscript(text string) string {
 	s = spokenDotRE.ReplaceAllString(s, ".$1")
 	s = regexp.MustCompile(`(?i)\b(open|go to|navigate to|visit)\s+(?:acts|axe)\.com\b`).ReplaceAllString(s, "$1 x.com")
 	s = regexp.MustCompile(`(?i)\b(acts|axe)\s+dot\s+com\b`).ReplaceAllString(s, "x.com")
+	s = regexp.MustCompile(`(?i)\bopenx\.com\b`).ReplaceAllString(s, "open x.com")
+	s = regexp.MustCompile(`(?i)\bopen\s+x\s+dot\s+com\b`).ReplaceAllString(s, "open x.com")
 	words := strings.Fields(s)
 	if len(words) > 1 {
 		// Drop immediately repeated words and repeated 2-word phrases
@@ -2141,43 +2143,18 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	forcedAnswer = ""
 	suiteMu.Unlock()
 	// Deterministic URL opener: "open x.com", "can you open x.com",
-	// "open a new tab and go to x.com" must be instant and reliable.
-	if answer == "" && dc != nil {
-		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
-		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "can you ", "could you ", "would you ", "please ", "just ", "go ahead and "}
-		for changed := true; changed; {
-			changed = false
-			for _, f := range fillers {
-				if strings.HasPrefix(low, f) {
-					low = strings.TrimSpace(strings.TrimPrefix(low, f))
-					changed = true
-				}
-			}
+	// "open a new tab and go to x.com" must be instant and reliable, and
+	// must work even when the Skydive app session/channel is down.
+	if answer == "" {
+		if a, ok := tryDeterministicOpen(prompt); ok {
+			answer = a
 		}
-		low = strings.Trim(low, ".!? ")
-		dom := extractOpenDomain(low)
-		if dom != "" {
-			u := "https://" + dom
-			app := "Brave Browser"
-			for _, cand := range []struct{ key, app string }{{"chrome", "Google Chrome"}, {"safari", "Safari"}, {"firefox", "Firefox"}, {"brave", "Brave Browser"}} {
-				if strings.Contains(low, cand.key) {
-					app = cand.app
-					break
-				}
-			}
-			var oerr error
-			if _, sterr := os.Stat("/Applications/" + app + ".app"); sterr == nil {
-				oerr = exec.Command("open", "-a", app, u).Run()
-				if oerr != nil {
-					oerr = exec.Command("open", u).Run()
-				}
-			} else {
-				oerr = exec.Command("open", u).Run()
-			}
-			if oerr == nil {
-				answer = "Opened " + dom + "."
-				appendLog(dcPath, "url_open: "+u+" app="+app)
-			}
+	}
+	// Instant conversational fast path (greetings/acks/filler-only), no LLM.
+	if answer == "" {
+		if a, ok := tryFastSmalltalk(prompt); ok {
+			answer = a
+			appendLog(dcPath, "smalltalk_fast: "+strings.ToLower(strings.TrimSpace(prompt)))
 		}
 	}
 	tools, toolAnswer := planTools(prompt)
@@ -2456,7 +2433,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	wantAgent := false
 	agentPrompt := prompt
 	lowPrompt := strings.ToLower(strings.TrimSpace(prompt))
-	if answer == "" && dc != nil && agentDriven {
+	if answer == "" && agentDriven {
 		wantAgent = true
 		if strings.HasPrefix(lowPrompt, "/agent ") {
 			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
@@ -2735,6 +2712,40 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			sendScan(ex.Name, ex.Command, ex.Stale)
 		}
 		close(keepStop)
+	}
+	if dc == nil {
+		// Local computer-use fallback: run the same lane agent loop with
+		// direct CGEvent execution (skyctl) when the app channel is down.
+		localSend := func(name string, cmd any, stale ...bool) {
+			_ = execCUCommandLocal(name, cmd)
+		}
+		if wantAgent {
+			ans, summary := runComputerUse(agentPrompt, localSend, 6)
+			appendLog(dcPath, "agent_local: "+summary)
+			if strings.TrimSpace(ans) == "" {
+				fbTools, fbAnswer := planTools(prompt)
+				for _, t := range fbTools {
+					localSend(t.Name, t.Command, false)
+				}
+				if fbAnswer != "" {
+					ans = fbAnswer
+				} else if ca, err := llmChat("You are divebar, a concise voice assistant. Reply in ONE short spoken sentence (max 14 words).", prompt); err == nil && strings.TrimSpace(ca) != "" {
+					ans = shortenSpoken(cleanAnswer(ca), 150)
+				} else {
+					ans = "Sorry, I couldn't finish that."
+				}
+			}
+			answer = shortenSpoken(cleanAnswer(ans), 200)
+			appendLog(dcPath, "answer: "+answer)
+			launchTTS()
+		} else {
+			for _, t := range tools {
+				localSend(t.Name, t.Command, false)
+			}
+			for _, ex := range extras {
+				localSend(ex.Name, ex.Command, ex.Stale)
+			}
+		}
 	}
 	if dc != nil {
 		label := map[string]any{
@@ -3599,9 +3610,11 @@ func handleUtteranceWav(wavBytes []byte, durMs int64, allowWaitDC bool, rawRms i
 		logf(`{"barge_in":true,"text":%q}`, text)
 		time.Sleep(120 * time.Millisecond)
 	}
-	if dc == nil {
+	if phoneTurnRecent(text, 5*time.Second) {
+		logf(`{"stt_dedup_phone":true,"text":%q}`, text)
 		return
 	}
+	markLocalTurn(text)
 	handlePrompt(text, dc)
 }
 

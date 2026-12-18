@@ -93,20 +93,9 @@ func execCUCommand(name string, cmd any) map[string]any {
 	dc := currentDC
 	micMu.Unlock()
 	if dc == nil {
-		// near-realtime: wait for a live data channel only (never for a busy turn)
-		dl := time.Now().Add(12 * time.Second)
-		for time.Now().Before(dl) {
-			time.Sleep(80 * time.Millisecond)
-			micMu.Lock()
-			dc = currentDC
-			micMu.Unlock()
-			if dc != nil {
-				break
-			}
-		}
-	}
-	if dc == nil {
-		return map[string]any{"ok": false, "error": "no live Skydive session"}
+		// Direct local fallback (CGEvent via skyctl): no 12s wait, works even
+		// when the Skydive app is unfocused/session down.
+		return execCUCommandLocal(name, cmd)
 	}
 	startCUKeepalive()
 	seq := atomic.AddInt64(&actSeq, 1)

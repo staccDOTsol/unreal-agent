@@ -123,21 +123,33 @@ func phoneAnswer(text string) string {
 	if prompt == "" {
 		return ""
 	}
-	// One agent context per lane; the phone is its own lane so phone chats do
-	// not pollute the local voice lane's context.
-	send := func(name string, cmd any, stale ...bool) {
-		_ = execCUCommand(name, cmd)
+	markPhoneTurn(prompt)
+	var ans string
+	if a, ok := tryDeterministicOpen(prompt); ok {
+		ans = a
+	} else if a, ok := tryFastSmalltalk(prompt); ok {
+		ans = a
 	}
-	ans, _ := runComputerUseLane("phone", prompt, send, 6)
 	if strings.TrimSpace(ans) == "" {
-		if ca, err := llmChat("You are divebar, a concise voice assistant with full control of this Mac. Reply in ONE short spoken sentence (max 18 words).", prompt); err == nil {
-			ans = shortenSpoken(cleanAnswer(ca), 220)
+		// One agent context per lane; the phone is its own lane so phone chats do
+		// not pollute the local voice lane's context. execCUCommand falls back to
+		// direct local control immediately when no Skydive channel is live.
+		send := func(name string, cmd any, stale ...bool) {
+			_ = execCUCommand(name, cmd)
+		}
+		ans, _ = runComputerUseLane("phone", prompt, send, 6)
+		if strings.TrimSpace(ans) == "" {
+			if ca, err := llmChat("You are divebar, a concise voice assistant with full control of this Mac. Reply in ONE short spoken sentence (max 18 words).", prompt); err == nil {
+				ans = shortenSpoken(cleanAnswer(ca), 220)
+			}
 		}
 	}
 	if strings.TrimSpace(ans) == "" {
 		ans = "Sorry, I couldn't finish that."
 	}
-	return shortenSpoken(cleanAnswer(ans), 220)
+	ans = shortenSpoken(cleanAnswer(ans), 220)
+	logf(`{"phone_answer":true,"prompt":%q,"answer":%q}`, prompt, ans)
+	return ans
 }
 
 func startPhoneServer() {

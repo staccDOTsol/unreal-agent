@@ -1,0 +1,69 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNormalizeAndOpenDomain(t *testing.T) {
+	got := normalizeTranscript("OpenX.com on one of the computers.")
+	if !strings.Contains(strings.ToLower(got), "open x.com") {
+		t.Fatalf("normalize OpenX.com => %q", got)
+	}
+	if dom := extractOpenDomain("open x.com on one of the computers"); dom != "x.com" {
+		t.Fatalf("extractOpenDomain open x.com => %q", dom)
+	}
+	if dom := extractOpenDomain("open a new tab and go to x.com"); dom != "x.com" {
+		t.Fatalf("extractOpenDomain new tab => %q", dom)
+	}
+}
+
+func TestTryFastSmalltalk(t *testing.T) {
+	cases := map[string]string{
+		"Hello?":          "Hey — I'm here.",
+		"thanks":          "Anytime.",
+		"yeah":            "Yep — I'm here.",
+		"Bro I and um":    "I'm here — go ahead.",
+		"how are you":     "Doing well — what do you need?",
+		"hey skydive hi":  "Hey — I'm here.",
+		"alright cool ok": "Yep — I'm here.",
+	}
+	for in, want := range cases {
+		got, ok := tryFastSmalltalk(in)
+		if !ok || got != want {
+			t.Fatalf("tryFastSmalltalk(%q) = %q,%v want %q,true", in, got, ok, want)
+		}
+	}
+	if _, ok := tryFastSmalltalk("open x.com"); ok {
+		t.Fatal("open x.com must not be handled by smalltalk")
+	}
+	if _, ok := tryFastSmalltalk("what is on my screen"); ok {
+		t.Fatal("screen query must not be handled by smalltalk")
+	}
+}
+
+func TestTurnDedupe(t *testing.T) {
+	markPhoneTurn("Open X dot com")
+	if !phoneTurnRecent("open x.com", 5*time.Second) {
+		t.Fatal("expected phone turn recent")
+	}
+	if phoneTurnRecent("something else", 5*time.Second) {
+		t.Fatal("unexpected match")
+	}
+}
+
+func TestExecCUCommandLocalAnnotationsSafe(t *testing.T) {
+	res := execCUCommandLocal("test", map[string]any{"type": "computer.annotations.clear"})
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("annotation clear local failed: %#v", res)
+	}
+	res = execCUCommandLocal("test", map[string]any{"type": "computer.sleep", "ms": 10})
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("sleep local failed: %#v", res)
+	}
+	res = execCUCommandLocal("test", map[string]any{"type": "bogus.command"})
+	if ok, _ := res["ok"].(bool); ok {
+		t.Fatalf("bogus command should fail: %#v", res)
+	}
+}
