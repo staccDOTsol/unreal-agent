@@ -1362,6 +1362,7 @@ func main() {
 	startTopologyDiscovery(skyHome)
 	go laneViewsLoop()
 	go startAdmin()
+	go startPhoneServer()
 	go func() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
