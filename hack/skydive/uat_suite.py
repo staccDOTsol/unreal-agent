@@ -95,6 +95,13 @@ PROBES = [
     ("p_move_xy_abs_points", {"type": "computer.move", "points": [[500, 300]], "absolute": True}),
     ("p_move_fromto_abs", {"type": "computer.move", "from": [100, 100], "to": [500, 300], "absolute": True}),
     ("p_move_x_y_abs_rel", {"type": "computer.move", "x": 500, "y": 300, "absolute": True, "relative": True}),
+    # binary nested-coordinate decoder: x/y are objects with absolute/relative keys
+    ("p_move_xobj_abs", {"type": "computer.move", "x": {"absolute": 500}, "y": {"absolute": 300}}),
+    ("p_move_xobj_rel", {"type": "computer.move", "x": {"relative": 10}, "y": {"relative": -5}}),
+    ("p_move_xobj_both", {"type": "computer.move", "x": {"absolute": 500, "relative": 0}, "y": {"absolute": 300, "relative": 0}}),
+    ("p_move_xobj_absrel", {"type": "computer.move", "x": {"absolute": 500, "relative": 10}, "y": {"absolute": 300, "relative": 10}}),
+    ("p_move_xobj_y_num", {"type": "computer.move", "x": {"absolute": 500}, "y": 300}),
+    ("p_move_xobj_rel_abs", {"type": "computer.move", "x": {"relative": 10, "absolute": 500}, "y": {"relative": -5, "absolute": 300}}),
     ("p_poly_str_did", {"type": "computer.polyline", "points": ["100,100", "200,200"], "drawing_id": "PL1"}),
     ("p_poly_arr_did", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "drawing_id": "PL1"}),
     ("p_poly_arr_style", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "style": {"color": "#ff3b30", "width": 6}, "drawing_id": "PL1"}),
