@@ -70,7 +70,11 @@ func TestExecCUCommandLocalAnnotationsSafe(t *testing.T) {
 }
 
 func TestListenToggle(t *testing.T) {
-	_ = os.Remove(listenMarkerPath())
+	// Isolate marker writes to a temp home so tests never touch the live
+	// ~/.unreal-agent/local_listen.off switch.
+	oldHome := skyHome
+	skyHome = t.TempDir()
+	defer func() { skyHome = oldHome }()
 	localListenEnabled.Store(true)
 	if setLocalListen(false) {
 		t.Fatal("setLocalListen(false) returned true")
