@@ -27,7 +27,6 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media"
 
 	"github.com/unreallabsai/unreal-agent/internal/preflight"
 	"github.com/unreallabsai/unreal-agent/internal/settings"
@@ -1367,19 +1366,11 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 		}
 		playDone <- err
 	}()
-	sent := 0
-	for _, pkt := range packets {
-		if len(pkt) == 0 || bytes.HasPrefix(pkt, []byte("OpusHead")) || bytes.HasPrefix(pkt, []byte("OpusTags")) {
-			continue
-		}
-		if tr != nil {
-			if err := tr.WriteSample(media.Sample{Data: pkt, Duration: 20 * time.Millisecond}); err != nil {
-				logf(`{"tts_write_error":%q}`, err.Error())
-			}
-		}
-		sent++
-		time.Sleep(20 * time.Millisecond)
-	}
+	// Do NOT send RTP on the WebRTC audio track: the Skydive app drops and
+	// reconnects its session when server audio RTP arrives (observed right
+	// after TTS), while we already play Soprano locally via afplay.
+	_ = tr
+	sent := audioPkts
 	var playErr error
 	select {
 	case playErr = <-playDone:
