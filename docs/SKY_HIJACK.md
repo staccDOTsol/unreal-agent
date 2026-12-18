@@ -48,11 +48,15 @@ WebRTC peer, and drives the app's data channel protocol directly.
    - deterministic `planTools` handles clear/inspect/click/press/type/draw text/shapes
    - imperative or screen-directed prompts (`/agent <goal>`, click/draw/scroll/what's on my screen…)
      run the model-driven observe→decide→act loop (`runComputerUse`, up to 3 steps, 16 s budget)
-     unless `SKY_AGENT_OFF=1`. Planner: gateway deepseek (`:8484`) first, local 9B (`:8088`) fallback.
-   - plain questions: local 9B `:8088` first -> gateway `:8484` -> deterministic
-     "click on <target>" OCR/window resolver -> Cairn (`:8099`) -> `divebar` lanes gateway
-     (`:8494/api/command`) -> deepseek-flash gateway fallback (`:8484/v1/chat/completions`).
-     The gateway speaks OpenAI Responses API ("new API") or local OpenAI/Ollama routes.
+     unless `SKY_AGENT_OFF=1`.
+   - plain questions: deterministic "click on <target>" OCR/window resolver -> model answer ->
+     Cairn (`:8099`) -> `divebar` lanes gateway (`:8494/api/command`) -> deepseek-flash
+     gateway fallback (`:8484/v1/chat/completions`).
+   - inference routing follows `inference_mode` in `~/.unreal-agent/config.json`:
+     `local` tries local 9B llama-server (`:8088`, `SKY_AGENT_MODEL`/`SKY_AGENT_BASE`)
+     first then gateway `:8484`; `remote` tries gateway first then local 9B as fallback.
+     The gateway speaks OpenAI Responses API ("new API") or local OpenAI/Ollama routes;
+     `llmChat` (answers) and `agentLLM` (planner) share the same ordered fallback chain.
 3. `computer.inspect.started`
 4. `computer.commands`:
    a. `computer.annotations.clear` (local + mirrored remote ink; per-host FIFO queue)
@@ -111,14 +115,14 @@ WebRTC peer, and drives the app's data channel protocol directly.
   launcher starts session (presses "Speak to Skydive" if idle)
 - real UI type + Enter -> input.text.append -> input.accepted -> answer -> inspect -> ink
   clear/text1/pen -> label -> tts_sent
-- feature suite in same turn (32 checks, ~2-4 s):
+- feature suite in same turn (35 checks, ~2-4 s):
   - fresh (11): clear, pen, text1, eraser, selection, task.activate/dismiss/finish
     (executor env errors ok), confirm.cancel, canvas.list, inspect (inspection_pending ok)
-  - stale wire-valid (18): press(char/key), click, text, styled ink, rect, sleep, wait,
-    scroll, drag, angle, label, fill, box, line, platter, circle, arc
+  - stale wire-valid (21): press(char/key), click, text, styled ink, rect, sleep, wait,
+    scroll, drag, angle, label, fill, box, line, platter, circle, arc, release, stop, hangup
   - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
 - assertions over dc/engine logs + reports -> uat_report.json (last run: 22/22 before the
-  wire-matrix expansion; UAT now asserts 32/32).
+  wire-matrix expansion; UAT now asserts 35/35).
 
 ## Computer use (agent-in-the-loop + prompt-routed agent)
 
@@ -131,9 +135,12 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
 - `divebar cu click X Y [right|middle|double]`, `dblclick`, `rightclick`, `type`, `press`,
   `draw`, `drawtext`, `erase`, `clear`, `inspect`, `sleep`, `scroll [dy] [dx]`,
   `drag x1 y1 x2 y2 [button]`, `label x y <text>`, `fill [color]`, `angle <degrees>`,
-  `act <json>`, `agent <goal>`, `raw <json>` → executes through `computer.commands` and
-  returns the app's `computer.command.results` / `client.error` feedback synchronously
-  (`POST /act`).
+  `wait <ts>`, `release`, `stop`, `hangup`, `canvaslist`, `confirmcancel`,
+  `task <activate|dismiss|finish> <id>`, `act <json>`, `agent <goal>`, `raw <json>` →
+  executes through `computer.commands` and returns the app's
+  `computer.command.results` / `client.error` feedback synchronously (`POST /act`).
+  Any other wire command can be sent verbatim with `divebar cu act '{"command":{...}}'`
+  or `divebar cu raw '{"name":"...","command":{...}}'`.
 - `divebar cu agent "<goal>"` or prompt prefix `/agent <goal>` → explicit model-driven
   observe→decide→act loop, up to 3 steps, 16 s budget. Planner: gateway deepseek first,
   local 9B fallback. Normal questions never use the tool loop.
@@ -141,8 +148,9 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
   round-trip is typically 60–550 ms. `/obs` ≈ 0.8–2 s (screencapture + OCR).
 - Tool alphabet exposed to the agent: click(left/right/middle), type literal text,
   press key, draw ink shapes/text, ink, erase/clear, inspect, sleep, scroll, drag,
-  label, fill, angle, done. (`divebar cu click` count/double currently maps to one
-  command payload; the wire double-click payload is not validated yet.)
+  label, fill, angle, release, stop, hangup, canvaslist, confirmcancel, wait,
+  task.activate/dismiss/finish, done. (`divebar cu click` count/double currently maps
+  to one command payload; the wire double-click payload is not validated yet.)
 
 ## Validated wire payloads (fuzz round 2, stale_context = wire-valid)
 - scroll: `{"type":"computer.scroll","dy":10,"dx":0}` (both dy & dx required; optional at/absolute/relative/ms/from).

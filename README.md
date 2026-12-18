@@ -27,7 +27,7 @@ divebar         # 60-second setup wizard
 - **Talks and listens.** Local STT (whisper large-v3-turbo, noise-gated, fan-proof), local LLM first for snappy answers, TTS back through the session.
 - **Coordinates.** Cairn fact/intent/hint graph + pi workers behind the gateway for multi-agent swarms; one worker per lane.
 - **Remote ink.** Draw on the other Mac too: `RemoteInk` overlay deployed over SSH, mirrored strokes from the engine.
-- **No vendor lock-in.** DeepSeek, OpenRouter, Anthropic, OpenAI, Ollama, llama-server, local GGUFs — pick per machine; the gateway speaks the OpenAI Responses API ("new API") or local OpenAI/Ollama routes, and Skyengine answers local 9B first with gateway fallback.
+- **No vendor lock-in.** DeepSeek, OpenRouter, Anthropic, OpenAI, Ollama, llama-server, local GGUFs — pick per machine; the gateway speaks the OpenAI Responses API ("new API") or local OpenAI/Ollama routes, and `inference_mode` (`local`|`remote`) picks whether Skyengine tries local 9B or the gateway first for answers and planner calls (each falls back to the other).
 
 ## Feature matrix
 
@@ -59,7 +59,7 @@ divebar cu agent "draw a red heart on the right and write hi at the top"
 divebar swarm "research X"   # Cairn multi-agent coordination
 ```
 
-The hijacked Skydive engine lives in `cmd/skyengine`; its admin API (`127.0.0.1:8599`) and UAT (`hack/skydive/uat.sh`, fast-fail, 32 checks) keep it honest. `docs/SKY_HIJACK.md` maps the app's full command grammar (including the remaining unvalidated move/hotkey/canvas/polyline payloads) against what is already wired and tested.
+The hijacked Skydive engine lives in `cmd/skyengine`; its admin API (`127.0.0.1:8599`) and UAT (`hack/skydive/uat.sh`, fast-fail, 35 checks) keep it honest. `docs/SKY_HIJACK.md` maps the app's full command grammar (including the remaining unvalidated move/hotkey/canvas/polyline payloads) against what is already wired and tested.
 
 ## Docs
 

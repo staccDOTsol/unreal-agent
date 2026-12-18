@@ -1,10 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,5 +98,119 @@ func TestInkMirrorQueuePreservesOrder(t *testing.T) {
 	want := []string{"mac1:ink1", "mac1:ink2", "mac1:clear"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("queue order = %v, want %v", got, want)
+	}
+}
+
+func TestOrderedChatRoutesRespectInferenceMode(t *testing.T) {
+	oldCfg := skyCfg
+	defer func() { skyCfg = oldCfg }()
+	skyCfg = settings.Settings{Listen: "127.0.0.1:8484", Model: "deepseek-flash"}
+	t.Setenv("SKY_AGENT_BASE", "http://127.0.0.1:9999/v1")
+	t.Setenv("SKY_AGENT_MODEL", "local-test")
+
+	skyCfg.InferenceMode = "local"
+	routes := orderedChatRoutes(300, time.Second, 2*time.Second)
+	if len(routes) != 2 || routes[0].Name != "local" || routes[1].Name != "gateway" {
+		t.Fatalf("local mode order = %+v", routes)
+	}
+	if routes[0].Base != "http://127.0.0.1:9999/v1" || routes[0].Model != "local-test" || routes[0].MaxTokens != 200 {
+		t.Fatalf("local route = %+v", routes[0])
+	}
+	if routes[1].Base != "http://127.0.0.1:8484/v1" || routes[1].Model != "deepseek-flash" || routes[1].MaxTokens != 300 {
+		t.Fatalf("gateway route = %+v", routes[1])
+	}
+
+	skyCfg.InferenceMode = "remote"
+	routes = orderedChatRoutes(300, time.Second, 2*time.Second)
+	if len(routes) != 2 || routes[0].Name != "gateway" || routes[1].Name != "local" {
+		t.Fatalf("remote mode order = %+v", routes)
+	}
+}
+
+func TestActionToCommandFullWireAlphabet(t *testing.T) {
+	cases := []struct {
+		tool string
+		act  map[string]any
+		want string
+	}{
+		{"release", map[string]any{}, "computer.release"},
+		{"stop", map[string]any{}, "computer.stop"},
+		{"hangup", map[string]any{}, "computer.hangup"},
+		{"canvaslist", map[string]any{}, "computer.canvas.list"},
+		{"confirmcancel", map[string]any{}, "computer.confirm.cancel"},
+		{"wait", map[string]any{"timestamp": float64(1234.5)}, "computer.wait"},
+		{"angle", map[string]any{"degrees": float64(45)}, "computer.angle"},
+		{"task.activate", map[string]any{"task_id": float64(7)}, "computer.task.activate"},
+		{"task.dismiss", map[string]any{"task_id": float64(8)}, "computer.task.dismiss"},
+		{"task.finish", map[string]any{"task_id": float64(9)}, "computer.task.finish"},
+	}
+	for _, c := range cases {
+		cmd, desc := actionToCommand(c.tool, c.act, 1024, 660)
+		m, ok := cmd.(map[string]any)
+		if !ok || m["type"] != c.want || desc == "" {
+			t.Errorf("actionToCommand(%s) = %#v %q, want type %s", c.tool, cmd, desc, c.want)
+		}
+	}
+	if cmd, _ := actionToCommand("wait", map[string]any{}, 1024, 660); cmd != nil {
+		t.Fatalf("wait without timestamp should be rejected, got %#v", cmd)
+	}
+	if cmd, _ := actionToCommand("task.finish", map[string]any{"task_id": float64(0)}, 1024, 660); cmd != nil {
+		t.Fatalf("task without positive id should be rejected, got %#v", cmd)
+	}
+	cmd, _ := actionToCommand("wait", map[string]any{"timestamp": float64(1234.5)}, 1024, 660)
+	if cmd.(map[string]any)["timestamp"] != 1234.5 {
+		t.Fatalf("wait timestamp = %#v", cmd)
+	}
+	cmd, _ = actionToCommand("task.activate", map[string]any{"task_id": float64(7)}, 1024, 660)
+	if cmd.(map[string]any)["task_id"] != 7 {
+		t.Fatalf("task_id = %#v", cmd)
+	}
+	cmd, _ = actionToCommand("angle", map[string]any{"degrees": float64(900)}, 1024, 660)
+	if cmd.(map[string]any)["degrees"] != 360 {
+		t.Fatalf("angle clamp = %#v", cmd)
+	}
+}
+
+func TestChatWithFallbackUsesNextRoute(t *testing.T) {
+	var firstCalls, secondCalls atomic.Int32
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstCalls.Add(1)
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	defer first.Close()
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondCalls.Add(1)
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		var req struct {
+			Model     string `json:"model"`
+			MaxTokens int    `json:"max_tokens"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if req.Model != "gateway-model" || req.MaxTokens != 300 {
+			t.Errorf("request = %+v", req)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": " second reply "}}},
+		})
+	}))
+	defer second.Close()
+
+	routes := []chatRoute{
+		{Name: "local", Base: first.URL + "/v1", Model: "local-model", Timeout: time.Second, MaxTokens: 200},
+		{Name: "gateway", Base: second.URL + "/v1", Model: "gateway-model", Timeout: time.Second, MaxTokens: 300},
+	}
+	reply, err := chatWithFallback(routes, "sys", "user", 0.1)
+	if err != nil {
+		t.Fatalf("chatWithFallback: %v", err)
+	}
+	if reply != "second reply" {
+		t.Fatalf("reply = %q", reply)
+	}
+	if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
+		t.Fatalf("calls first=%d second=%d", firstCalls.Load(), secondCalls.Load())
 	}
 }

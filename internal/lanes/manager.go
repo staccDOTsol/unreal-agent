@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -179,21 +180,25 @@ func NewManager(options Options) *Manager {
 	return manager
 }
 
+// quadrantRects splits a screen into count row-major tiles. The common cases
+// keep the classic 2x2 (4) and 1x2 (2) layouts exactly; other counts use the
+// smallest near-square grid so config quadrants up to 16 are real lanes.
 func quadrantRects(width, height, count int) []Rect {
-	switch count {
-	case 1:
-		return []Rect{{0, 0, width, height}}
-	case 2:
-		return []Rect{{0, 0, width / 2, height}, {width / 2, 0, width - width/2, height}}
-	default:
-		w1, h1 := width/2, height/2
-		return []Rect{
-			{0, 0, w1, h1},
-			{w1, 0, width - w1, h1},
-			{0, h1, w1, height - h1},
-			{w1, h1, width - w1, height - h1},
-		}
+	if count <= 0 {
+		count = DefaultQuadrants
 	}
+	cols := int(math.Ceil(math.Sqrt(float64(count))))
+	rows := (count + cols - 1) / cols
+	rects := make([]Rect, 0, count)
+	for i := 0; i < count; i++ {
+		col, row := i%cols, i/cols
+		x0 := width * col / cols
+		x1 := width * (col + 1) / cols
+		y0 := height * row / rows
+		y1 := height * (row + 1) / rows
+		rects = append(rects, Rect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0})
+	}
+	return rects
 }
 
 // Sync reconciles the lane table with the current physical displays, the
@@ -276,7 +281,10 @@ func (manager *Manager) Sync() []Screen {
 			lane := manager.lanes[id]
 			if lane == nil {
 				now := time.Now()
-				label := fmt.Sprintf("%s %s", screen.Name, labels[q%len(labels)])
+				label := fmt.Sprintf("%s Q%d", screen.Name, q)
+				if q < len(labels) {
+					label = fmt.Sprintf("%s %s", screen.Name, labels[q])
+				}
 				lane = &Lane{ID: id, Name: label, ScreenID: screen.ID, Quadrant: q, Status: "idle", CreatedAt: now, UpdatedAt: now, mu: &sync.Mutex{}}
 			}
 			lane.Rect = rects[q]
@@ -727,12 +735,27 @@ func (manager *Manager) Broadcast(ctx context.Context, prompt string, laneIDs []
 // BroadcastAsync starts a broadcast in the background and returns the number
 // of lanes it will run.
 func (manager *Manager) BroadcastAsync(prompt string, laneIDs []string) int {
+	return manager.StartBroadcastAsync(prompt, laneIDs, "look")
+}
+
+// StartBroadcastAsync runs a prompt on the given lanes ("all"/empty = every
+// lane) asynchronously. Mutating ops (click/insert/plan) hold the writer lock
+// for the whole broadcast so explicit lane lists cannot bypass the lock.
+func (manager *Manager) StartBroadcastAsync(prompt string, laneIDs []string, op string) int {
 	if len(laneIDs) == 0 || (len(laneIDs) == 1 && laneIDs[0] == "all") {
 		laneIDs = nil
 		for _, lane := range manager.Lanes() {
 			laneIDs = append(laneIDs, lane.ID)
 		}
 	}
-	go manager.Broadcast(context.Background(), prompt, laneIDs)
-	return len(laneIDs)
+	ids := append([]string(nil), laneIDs...)
+	mutating := op == "click" || op == "insert" || op == "plan"
+	go func() {
+		if mutating {
+			manager.writerMu.Lock()
+			defer manager.writerMu.Unlock()
+		}
+		manager.Broadcast(context.Background(), prompt, ids)
+	}()
+	return len(ids)
 }

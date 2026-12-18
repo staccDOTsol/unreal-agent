@@ -28,7 +28,7 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		base = strings.TrimRight(v, "/")
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|middle|double] | dblclick x y | rightclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | scroll [dy] [dx] | drag x1 y1 x2 y2 [button] | label x y <text> | fill [color] | angle <degrees> | act <json> | agent <goal> | raw <json>")
+		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|middle|double] | dblclick x y | rightclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | scroll [dy] [dx] | drag x1 y1 x2 y2 [button] | label x y <text> | fill [color] | angle <degrees> | wait <ts> | release | stop | hangup | canvaslist | confirmcancel | task <activate|dismiss|finish> <id> | act <json> | agent <goal> | raw <json>")
 		return 2
 	}
 	sub := args[0]
@@ -113,8 +113,35 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": "draw", "tool": "draw", "shape": rest[0], "color": color})
 	case "drawtext":
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": "drawtext", "tool": "drawtext", "text": strings.Join(rest, " ")})
-	case "erase", "clear", "inspect":
+	case "erase", "clear", "inspect", "release", "stop", "hangup", "canvaslist", "confirmcancel":
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": sub, "tool": sub})
+	case "wait":
+		if len(rest) == 0 {
+			fmt.Fprintln(stderr, "usage: divebar cu wait <timestamp-seconds>")
+			return 2
+		}
+		ts, err := strconv.ParseFloat(rest[0], 64)
+		if err != nil || ts < 0 {
+			fmt.Fprintln(stderr, "divebar cu wait: timestamp must be a nonnegative number")
+			return 2
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "wait", "tool": "wait", "timestamp": ts})
+	case "task":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "usage: divebar cu task <activate|dismiss|finish> <task-id>")
+			return 2
+		}
+		action := strings.TrimPrefix(strings.ToLower(rest[0]), "task.")
+		if action != "activate" && action != "dismiss" && action != "finish" {
+			fmt.Fprintln(stderr, "divebar cu task: action must be activate, dismiss or finish")
+			return 2
+		}
+		id, err := strconv.Atoi(rest[1])
+		if err != nil || id <= 0 {
+			fmt.Fprintln(stderr, "divebar cu task: task id must be a positive integer")
+			return 2
+		}
+		return cuAct(client, base, stdout, stderr, map[string]any{"name": "task_" + action, "tool": "task." + action, "task_id": id})
 	case "sleep":
 		ms := 300
 		if len(rest) > 0 {

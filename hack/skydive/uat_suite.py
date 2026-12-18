@@ -43,6 +43,9 @@ STALE = [
     ("s_platter", {"type": "computer.platter", "from": [60, 60], "to": [240, 180], "drawing_id": "P1"}),
     ("s_circle", {"type": "computer.circle", "center": [200, 200], "radius": 40, "drawing_id": "C1"}),
     ("s_arc", {"type": "computer.arc", "center": [200, 200], "radius": 40, "start_degrees": 0, "end_degrees": 90, "drawing_id": "A1"}),
+    ("s_release", {"type": "computer.release"}),
+    ("s_stop", {"type": "computer.stop"}),
+    ("s_hangup", {"type": "computer.hangup"}),
 ]
 NEG = [
     ("n_rect_bare", {"type": "computer.rect"}, "invalid_command"),

@@ -89,32 +89,98 @@ func llmChatAt(base, model string, body []byte, timeout time.Duration) (string, 
 	return strings.TrimSpace(out.Choices[0].Message.Content), nil
 }
 
-// agentLLM is used for computer-use planning: gateway (deepseek) first for
-// reliable JSON/tool decisions, local 9B as fallback.
-func agentLLM(system, user string) (string, error) {
-	model := skyCfg.Model
-	if strings.TrimSpace(model) == "" {
-		model = "deepseek-flash"
+// chatRoute is one inference endpoint in the local/gateway fallback chain.
+type chatRoute struct {
+	Name      string
+	Base      string
+	Model     string
+	Timeout   time.Duration
+	MaxTokens int
+}
+
+func inferenceMode() string {
+	if strings.EqualFold(strings.TrimSpace(skyCfg.InferenceMode), "remote") {
+		return "remote"
 	}
-	payload := map[string]any{
-		"model": model,
+	return "local"
+}
+
+func localModelName() string {
+	if v := strings.TrimSpace(os.Getenv("SKY_AGENT_MODEL")); v != "" {
+		return v
+	}
+	return "staccs-qwen35-9b-ablit-qwencoin"
+}
+
+func localBaseURL() string {
+	if v := strings.TrimSpace(os.Getenv("SKY_AGENT_BASE")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return "http://127.0.0.1:8088/v1"
+}
+
+func gatewayModelName() string {
+	if v := strings.TrimSpace(skyCfg.Model); v != "" {
+		return v
+	}
+	return "deepseek-flash"
+}
+
+// orderedChatRoutes returns the inference chain for the configured
+// inference_mode: "local" tries the local 9B llama-server first then the
+// gateway (API/Responses API); "remote" tries the gateway first then local as
+// a fallback. The gateway itself translates chat completions to the new
+// Responses API or forwards to local/Ollama routes.
+func orderedChatRoutes(maxTokens int, localTimeout, gatewayTimeout time.Duration) []chatRoute {
+	local := chatRoute{
+		Name: "local", Base: localBaseURL(), Model: localModelName(),
+		Timeout: localTimeout, MaxTokens: min(maxTokens, 200),
+	}
+	gateway := chatRoute{
+		Name: "gateway", Base: "http://" + skyCfg.Listen + "/v1", Model: gatewayModelName(),
+		Timeout: gatewayTimeout, MaxTokens: maxTokens,
+	}
+	if inferenceMode() == "remote" {
+		return []chatRoute{gateway, local}
+	}
+	return []chatRoute{local, gateway}
+}
+
+func chatCompletion(route chatRoute, system, user string, temperature float64) (string, error) {
+	body, _ := json.Marshal(map[string]any{
+		"model": route.Model,
 		"messages": []map[string]string{
 			{"role": "system", "content": system},
 			{"role": "user", "content": user},
 		},
-		"temperature": 0.1,
-		"max_tokens":  300,
+		"temperature": temperature,
+		"max_tokens":  route.MaxTokens,
+	})
+	return llmChatAt(route.Base, route.Model, body, route.Timeout)
+}
+
+func chatWithFallback(routes []chatRoute, system, user string, temperature float64) (string, error) {
+	var lastErr error
+	for _, route := range routes {
+		reply, err := chatCompletion(route, system, user, temperature)
+		if err == nil && strings.TrimSpace(reply) != "" {
+			return strings.TrimSpace(reply), nil
+		}
+		if err == nil {
+			err = fmt.Errorf("%s: empty reply", route.Name)
+		}
+		lastErr = err
 	}
-	body, _ := json.Marshal(payload)
-	if reply, err := llmChatAt("http://"+skyCfg.Listen+"/v1", model, body, 14*time.Second); err == nil && strings.TrimSpace(reply) != "" {
-		return reply, nil
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no inference routes configured")
 	}
-	localModel := os.Getenv("SKY_AGENT_MODEL")
-	if localModel == "" {
-		localModel = "staccs-qwen35-9b-ablit-qwencoin"
-	}
-	lb, _ := json.Marshal(map[string]any{"model": localModel, "messages": []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}}, "temperature": 0.1, "max_tokens": 200})
-	return llmChatAt("http://127.0.0.1:8088/v1", localModel, lb, 6*time.Second)
+	return "", lastErr
+}
+
+// agentLLM is used for computer-use planning. Route order follows
+// inference_mode (local-first in local mode, gateway-first in remote mode).
+func agentLLM(system, user string) (string, error) {
+	return chatWithFallback(orderedChatRoutes(300, 6*time.Second, 14*time.Second), system, user, 0.1)
 }
 
 func looksLikeThoughts(s string) bool {
@@ -131,43 +197,7 @@ func looksLikeThoughts(s string) bool {
 }
 
 func llmChat(system, user string) (string, error) {
-	model := skyCfg.Model
-	if strings.TrimSpace(model) == "" {
-		model = "deepseek-flash"
-	}
-	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "system", "content": system},
-			{"role": "user", "content": user},
-		},
-		"temperature": 0.2,
-		"max_tokens":  300,
-	}
-	body, _ := json.Marshal(payload)
-	// fast path: local 9B llama-server (near-realtime agent decisions)
-	localModel := os.Getenv("SKY_AGENT_MODEL")
-	if localModel == "" {
-		localModel = "staccs-qwen35-9b-ablit-qwencoin"
-	}
-	localBase := os.Getenv("SKY_AGENT_BASE")
-	if localBase == "" {
-		localBase = "http://127.0.0.1:8088/v1"
-	}
-	localPayload := map[string]any{
-		"model": localModel,
-		"messages": []map[string]string{
-			{"role": "system", "content": system},
-			{"role": "user", "content": user},
-		},
-		"temperature": 0.2,
-		"max_tokens":  200,
-	}
-	lb, _ := json.Marshal(localPayload)
-	if reply, err := llmChatAt(localBase, localModel, lb, 4*time.Second); err == nil && reply != "" {
-		return reply, nil
-	}
-	return llmChatAt("http://"+skyCfg.Listen+"/v1", model, body, 25*time.Second)
+	return chatWithFallback(orderedChatRoutes(300, 4*time.Second, 25*time.Second), system, user, 0.2)
 }
 
 func llmChatOld(system, user string) (string, error) {
@@ -404,6 +434,40 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		return map[string]any{"type": "computer.inspect"}, "Inspecting."
 	case "clear":
 		return map[string]any{"type": "computer.annotations.clear"}, "Cleared."
+	case "release":
+		return map[string]any{"type": "computer.release"}, "Released holds."
+	case "stop":
+		return map[string]any{"type": "computer.stop"}, "Stopped."
+	case "hangup":
+		return map[string]any{"type": "computer.hangup"}, "Hung up."
+	case "canvaslist", "canvas.list", "canvases":
+		return map[string]any{"type": "computer.canvas.list"}, "Listed canvases."
+	case "confirmcancel", "confirm.cancel":
+		return map[string]any{"type": "computer.confirm.cancel"}, "Cancelled review."
+	case "wait":
+		ts, ok := act["timestamp"].(float64)
+		if !ok || ts < 0 {
+			return nil, ""
+		}
+		return map[string]any{"type": "computer.wait", "timestamp": ts}, fmt.Sprintf("Waited until %.3f.", ts)
+	case "task.activate", "taskactivate":
+		id := num("task_id", 0)
+		if id <= 0 {
+			return nil, ""
+		}
+		return map[string]any{"type": "computer.task.activate", "task_id": id}, fmt.Sprintf("Activated task %d.", id)
+	case "task.dismiss", "taskdismiss":
+		id := num("task_id", 0)
+		if id <= 0 {
+			return nil, ""
+		}
+		return map[string]any{"type": "computer.task.dismiss", "task_id": id}, fmt.Sprintf("Dismissed task %d.", id)
+	case "task.finish", "taskfinish":
+		id := num("task_id", 0)
+		if id <= 0 {
+			return nil, ""
+		}
+		return map[string]any{"type": "computer.task.finish", "task_id": id}, fmt.Sprintf("Finished task %d.", id)
 	case "erase":
 		return map[string]any{"type": "computer.ink", "tool": "eraser", "points": []string{"200,200", "800,500"}}, "Erased."
 	case "draw":

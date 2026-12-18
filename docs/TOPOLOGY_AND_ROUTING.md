@@ -95,6 +95,9 @@ Manual trigger: `POST /api/gov` or `divebar` lanes API. Stats appear in
   skydive_restart screencontroller_port preflight_auto`. The engine honors
   `skydive.log` / `skydive.dc_log` (env `SKY_LOG`/`SKY_DC_LOG` still win) and
   `whisper_model` for STT; lanes/remote-audio STT also read `whisper_model`.
+  `inference_mode` (local|remote) controls skyengine's local-9B/gateway inference
+  order for both answer and agent-planner calls (gateway routes speak the new
+  Responses API or local OpenAI/Ollama; each mode falls back to the other).
 
 ## Startup sus / inference smoke (`internal/preflight`)
 
@@ -128,7 +131,7 @@ to those hosts in FIFO order). Preflight reports which hosts have it live.
 
 - `bash hack/skydive/uat.sh` — full hijack E2E in ~20–24 s, fail-fast:
   engine build/restart → Skydive session → real UI prompt → input.accepted →
-  answer → ink (clear/text1/pen) → 32-check feature suite → label → TTS.
+  answer → ink (clear/text1/pen) → 35-check feature suite → label → TTS.
 - `divebar preflight --wait --json` — CLI/SSH/model smoke report.
 - `divebar topology` + lanes `/api/topology`, `/api/pick`, `/api/gov`.
 

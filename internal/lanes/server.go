@@ -89,8 +89,8 @@ func NewServer(manager *Manager) http.Handler {
 				writeJSON(w, http.StatusAccepted, map[string]any{"started": 1, "lane_id": lane.ID, "window_id": manager.windowID, "op": defaultOp(request.Op)})
 				return
 			}
-			started := manager.BroadcastAsync(strings.TrimSpace(request.Prompt), request.Lanes)
-			writeJSON(w, http.StatusAccepted, map[string]any{"started": started})
+			started := manager.StartBroadcastAsync(strings.TrimSpace(request.Prompt), request.Lanes, request.Op)
+			writeJSON(w, http.StatusAccepted, map[string]any{"started": started, "op": defaultOp(request.Op)})
 		case r.Method == http.MethodPost && strings.HasPrefix(path, "/api/lanes/"):
 			rest := strings.TrimPrefix(path, "/api/lanes/")
 			laneID, action, ok := strings.Cut(rest, "/")
@@ -233,7 +233,7 @@ section{background:#0f1318;border:1px solid #1e232b;border-radius:12px;padding:1
   <span id="cap" class="pill">capture …</span>
   <span id="stats" class="pill">0 lanes</span>
   <span id="tokens" class="pill">0 tok</span>
-  <form id="f"><input id="p" type="text" placeholder="Tell all lanes what to do…" autocomplete="off"><button id="go" type="submit">Run all</button></form>
+  <form id="f"><input id="p" type="text" placeholder="Tell the picked lane what to do…" autocomplete="off"><button id="go" type="submit">Run lane</button></form>
   <button class="ghost" id="vplus">+ virtual screen</button>
   <span id="vcount" class="pill">0 virtual</span>
 </header>

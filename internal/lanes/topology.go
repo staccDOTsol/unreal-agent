@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
@@ -144,7 +145,7 @@ func (manager *Manager) WindowPlacements(screens []Screen) []WindowPlacement {
 		if target == nil {
 			continue
 		}
-		q := quadrantFor(*target, int(cx), int(cy))
+		q := quadrantFor(*target, int(cx), int(cy), manager.quadrants)
 		out = append(out, WindowPlacement{ID: w.ID, App: w.App, Title: w.Title, X: w.X, Y: w.Y, W: w.W, H: w.H,
 			Display: target.ID, Quadrant: q, LaneID: fmt.Sprintf("%s-q%d", target.ID, q)})
 	}
@@ -166,14 +167,44 @@ func (manager *Manager) PickWindow(query string) (Lane, WindowPlacement, error) 
 }
 
 // quadrantFor maps a point inside a screen (top-left origin) to a row-major
-// quadrant: Q0 Q1 over Q2 Q3.
-func quadrantFor(screen Screen, x, y int) int {
-	q := 0
-	if screen.Width > 0 && x >= screen.Width/2 {
-		q++
+// quadrant tile: Q0 Q1 over Q2 Q3 for the default 4, and the matching
+// ceil(sqrt(count)) grid for other configured quadrant counts.
+func quadrantFor(screen Screen, x, y, quadrants int) int {
+	if quadrants <= 0 {
+		quadrants = DefaultQuadrants
 	}
-	if screen.Height > 0 && y >= screen.Height/2 {
-		q += 2
+	if screen.Width <= 0 || screen.Height <= 0 {
+		return 0
+	}
+	if quadrants == 4 {
+		q := 0
+		if x >= screen.Width/2 {
+			q++
+		}
+		if y >= screen.Height/2 {
+			q += 2
+		}
+		return q
+	}
+	cols := int(math.Ceil(math.Sqrt(float64(quadrants))))
+	rows := (quadrants + cols - 1) / cols
+	col := x * cols / screen.Width
+	row := y * rows / screen.Height
+	if col < 0 {
+		col = 0
+	}
+	if col >= cols {
+		col = cols - 1
+	}
+	if row < 0 {
+		row = 0
+	}
+	if row >= rows {
+		row = rows - 1
+	}
+	q := row*cols + col
+	if q >= quadrants {
+		q = quadrants - 1
 	}
 	return q
 }
@@ -186,7 +217,7 @@ func (manager *Manager) PickTurn(display string, quadrant int, x, y *int) (Lane,
 	if display != "" {
 		for _, s := range screens {
 			if s.ID == display || s.Name == display || (s.Kind == "remote" && strings.EqualFold(s.RemoteHost, display)) {
-				if quadrant < 0 || quadrant > 3 {
+				if quadrant < 0 || quadrant >= manager.quadrants {
 					quadrant = 0
 				}
 				return manager.laneByScreenQuadrant(s.ID, quadrant)
@@ -204,7 +235,7 @@ func (manager *Manager) PickTurn(display string, quadrant int, x, y *int) (Lane,
 	if have {
 		for _, s := range screens {
 			if s.Kind == "display" && s.Online && px >= 0 && py >= 0 && px < s.Width && py < s.Height {
-				return manager.laneByScreenQuadrant(s.ID, quadrantFor(s, px, py))
+				return manager.laneByScreenQuadrant(s.ID, quadrantFor(s, px, py, manager.quadrants))
 			}
 		}
 	}
@@ -304,17 +335,7 @@ func (manager *Manager) StartRoutedTurn(prompt, display string, quadrant int, x,
 	if err != nil {
 		return Lane{}, err
 	}
-	if op == "" {
-		op = "look"
-	}
-	mutating := op == "click" || op == "insert" || op == "plan"
-	go func() {
-		if mutating {
-			manager.writerMu.Lock()
-			defer manager.writerMu.Unlock()
-		}
-		manager.Turn(context.Background(), lane.ID, prompt)
-	}()
+	manager.StartBroadcastAsync(prompt, []string{lane.ID}, op)
 	return lane, nil
 }
 
