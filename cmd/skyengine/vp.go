@@ -157,15 +157,9 @@ func vpHandleFrame(frame []int16) {
 
 	vpMu.Lock()
 	defer vpMu.Unlock()
-	if !inTTS {
+	if !inTTS && !vpRecording {
 		// Slow ambient floor estimator when nothing is playing.
 		vpAmbient = 0.96*vpAmbient + 0.04*rms
-		if vpRecording {
-			vpRecording = false
-			vpRec = nil
-			vpLoud = 0
-			vpSilent = 0
-		}
 		// Keep a small pre-roll ring for when playback starts.
 		vpPreRoll = append(vpPreRoll, frame...)
 		maxPre := vpSampleRate * 2
@@ -174,7 +168,7 @@ func vpHandleFrame(frame []int16) {
 		}
 		return
 	}
-	if busy {
+	if busy && !vpRecording {
 		return
 	}
 	// Threshold: adaptive to the ambient floor, minimum loud enough to clear
