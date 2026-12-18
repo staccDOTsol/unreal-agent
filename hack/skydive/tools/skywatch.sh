@@ -7,12 +7,26 @@ export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export HOME=/Users/stacc
 LOG=/tmp/skywatch.log
 fails=0
+stop_skydive_voice() {
+  [ -f "$HOME/.unreal-agent/local_listen.off" ] || return 0
+  osascript >/dev/null 2>&1 <<'APPLESCRIPT'
+tell application "System Events"
+  tell process "Skydive"
+    if exists menu item "Stop Voice" of menu 1 of menu bar item "Session" of menu bar 1 then
+      click menu item "Stop Voice" of menu 1 of menu bar item "Session" of menu bar 1
+    end if
+  end tell
+end tell
+APPLESCRIPT
+}
 front_app() {
   local asn
   asn=$(lsappinfo front 2>/dev/null)
   [ -n "$asn" ] || return 0
   lsappinfo info -only name "$asn" 2>/dev/null | sed -n 's/.*="\(.*\)"/\1/p'
 }
+# Keep Skydive's own Realtime voice capture off while SkyPhone owns voice.
+stop_skydive_voice
 while true; do
   st=$(curl -s -m 2 http://127.0.0.1:8599/status 2>/dev/null)
   if echo "$st" | grep -q '"dc":true'; then
@@ -34,6 +48,7 @@ while true; do
           break
         fi
       done
+      stop_skydive_voice
       if [ -n "$prev" ] && [ "$prev" != "Skydive" ] && [ "$prev" != "skydive" ]; then
         open -a "$prev" 2>/dev/null
       fi
