@@ -102,11 +102,26 @@ var axNoiseRoles = map[string]bool{
 	"AXImage": true, "AXUnknown": true, "AXGroup": true, "AXCell": true,
 	"AXRow": true, "AXOutline": true, "AXTable": true, "AXColumn": true,
 	"AXApplication": true, "AXMenuBar": true, "AXMenuBarItem": true,
-	"AXMenu": true, "AXMenuItem": true,
+	"AXMenu": true, "AXMenuItem": true, "AXButton": true, "AXPopUpButton": true,
+	"AXToolbar": true, "AXMenuButton": true,
 }
 
 func cleanAXText(t string) string {
 	t = strings.Join(strings.Fields(t), " ")
+	hasLetter := false
+	digitCount := 0
+	for _, r := range t {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			hasLetter = true
+			break
+		}
+		if r >= '0' && r <= '9' {
+			digitCount++
+		}
+	}
+	if !hasLetter && digitCount < 4 {
+		return ""
+	}
 	if len([]rune(t)) > 90 {
 		t = string([]rune(t)[:90]) + "…"
 	}

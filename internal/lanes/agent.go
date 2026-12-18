@@ -363,7 +363,7 @@ func (manager *Manager) laneAXTexts(lane *Lane, screen Screen) []string {
 	x1, y1 := x0+float64(lane.Rect.Width), y0+float64(lane.Rect.Height)
 	seen := map[string]bool{}
 	texts := []string{}
-	skip := map[string]bool{"AXScrollBar": true, "AXValueIndicator": true, "AXSplitter": true, "AXImage": true, "AXUnknown": true, "AXGroup": true, "AXMenuBar": true, "AXMenuItem": true, "AXMenuBarItem": true}
+	skip := map[string]bool{"AXScrollBar": true, "AXValueIndicator": true, "AXSplitter": true, "AXImage": true, "AXUnknown": true, "AXGroup": true, "AXMenuBar": true, "AXMenuItem": true, "AXMenuBarItem": true, "AXButton": true, "AXPopUpButton": true, "AXToolbar": true, "AXMenuButton": true}
 	for _, app := range payload.Apps {
 		for _, it := range app.Items {
 			if skip[it.Role] || !it.HasBounds || it.W <= 0 || it.H <= 0 {

@@ -199,9 +199,9 @@ func refreshLaneViews(reason string) (int, error) {
 			apps = []string{localObs.App}
 		}
 		// Exact accessibility text first, Vision OCR as fallback/extra.
-		texts := mergeTextLists(laneTextsFromAX(localAX, q, 8), laneOCRFromObs(localObs, q))
-		if len(texts) > 8 {
-			texts = texts[:8]
+		texts := mergeTextLists(laneTextsFromAX(localAX, q, 5), laneOCRFromObs(localObs, q))
+		if len(texts) > 10 {
+			texts = texts[:10]
 		}
 		lanes = append(lanes, laneView{
 			ID: fmt.Sprintf("display-1-q%d", q), Screen: "display-1", Machine: "this Mac",
@@ -221,9 +221,9 @@ func refreshLaneViews(reason string) (int, error) {
 		for q := 0; q < 4; q++ {
 			dest := fmt.Sprintf("%s/%s-q%d.png", lanesDir, screenID, q)
 			_, _ = cropQuadrantPNG(p.PNG, q, dest)
-			texts := mergeTextLists(laneTextsFromAX(peerAX, q, 8), laneOCRFromObs(p.Obs, q))
-			if len(texts) > 8 {
-				texts = texts[:8]
+			texts := mergeTextLists(laneTextsFromAX(peerAX, q, 5), laneOCRFromObs(p.Obs, q))
+			if len(texts) > 10 {
+				texts = texts[:10]
 			}
 			lanes = append(lanes, laneView{
 				ID: fmt.Sprintf("%s-q%d", screenID, q), Screen: screenID, Machine: p.Alias,
