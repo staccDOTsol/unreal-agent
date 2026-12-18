@@ -24,6 +24,7 @@ const (
 var (
 	vpMu         sync.Mutex
 	vpAmbient    float64 = 0.0007
+	vpEchoEMA    float64 = 0.0015
 	vpRecording  bool
 	vpRec        []int16
 	vpPreRoll    []int16
@@ -173,12 +174,24 @@ func vpHandleFrame(frame []int16) {
 	}
 	// Threshold: adaptive to the ambient floor, minimum loud enough to clear
 	// VoiceProcessingIO residual speaker echo.
-	thr := 0.0040
+	// Learn the VoiceProcessingIO residual echo during TTS so the trigger
+	// adapts to loudness/room without false-firing on the reply itself.
+	if !vpRecording {
+		vpEchoEMA = 0.85*vpEchoEMA + 0.15*rms
+		if now.Sub(vpLastRMSLog) > 800*time.Millisecond {
+			vpLastRMSLog = now
+			logf(`{"vp_tts_level":true,"rms":%.4f,"ambient":%.4f,"echo_ema":%.4f}`, rms, vpAmbient, vpEchoEMA)
+		}
+	}
+	thr := 0.0035
 	if a := vpAmbient*4.0 + 0.0015; a > thr {
 		thr = a
 	}
-	if thr > 0.025 {
-		thr = 0.025
+	if e := vpEchoEMA*2.8 + 0.0020; e > thr {
+		thr = e
+	}
+	if thr > 0.03 {
+		thr = 0.03
 	}
 	if !vpRecording {
 		if rms > thr {

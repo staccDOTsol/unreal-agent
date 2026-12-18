@@ -211,16 +211,25 @@ func refreshLaneViews(reason string) (int, error) {
 
 	peers := observePeerScreens(home)
 	for _, p := range peers {
-		if p.Err != "" || len(p.PNG) == 0 {
-			continue
-		}
 		screenID := "remote-" + p.Alias
-		_ = pushScreenFrameToLanes(screenID, p.PNG)
 		wi, _ := getSkyWindowsPeer(home, p.Alias)
 		peerAX := runSkyAXPeer(home, p.Alias)
+		havePNG := len(p.PNG) > 0
+		if havePNG {
+			_ = pushScreenFrameToLanes(screenID, p.PNG)
+		}
+		// Even when the peer's video stream is down (e.g. Mac2 capture
+		// permission/session issue), its accessibility tree + window list
+		// over SSH still gives exact visible text for both-Mac answers.
+		if !havePNG && len(peerAX.Apps) == 0 && len(wi.Windows) == 0 && len(p.Obs.Items) == 0 {
+			continue
+		}
 		for q := 0; q < 4; q++ {
-			dest := fmt.Sprintf("%s/%s-q%d.png", lanesDir, screenID, q)
-			_, _ = cropQuadrantPNG(p.PNG, q, dest)
+			dest := ""
+			if havePNG {
+				dest = fmt.Sprintf("%s/%s-q%d.png", lanesDir, screenID, q)
+				_, _ = cropQuadrantPNG(p.PNG, q, dest)
+			}
 			texts := mergeTextLists(laneTextsFromAX(peerAX, q, 5), laneOCRFromObs(p.Obs, q))
 			if len(texts) > 10 {
 				texts = texts[:10]
