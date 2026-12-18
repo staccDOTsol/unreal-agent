@@ -180,7 +180,9 @@ func chatWithFallback(routes []chatRoute, system, user string, temperature float
 // agentLLM is used for computer-use planning. Route order follows
 // inference_mode (local-first in local mode, gateway-first in remote mode).
 func agentLLM(system, user string) (string, error) {
-	return chatWithFallback(orderedChatRoutes(300, 6*time.Second, 14*time.Second), system, user, 0.1)
+	// 300 tokens was too small: reasoning consumed the budget and the JSON
+	// tool call came back empty ("gateway: empty reply").
+	return chatWithFallback(orderedChatRoutes(900, 6*time.Second, 18*time.Second), system, user, 0.1)
 }
 
 func looksLikeThoughts(s string) bool {
@@ -197,7 +199,9 @@ func looksLikeThoughts(s string) bool {
 }
 
 func llmChat(system, user string) (string, error) {
-	return chatWithFallback(orderedChatRoutes(300, 4*time.Second, 25*time.Second), system, user, 0.2)
+	// DeepSeek reasoning models spend hidden reasoning tokens inside
+	// max_tokens; a 300 cap can end with empty content.
+	return chatWithFallback(orderedChatRoutes(700, 4*time.Second, 25*time.Second), system, user, 0.2)
 }
 
 func llmChatOld(system, user string) (string, error) {
@@ -290,7 +294,7 @@ Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> 
 Coordinates are picture pixels (0..W, 0..H): you may draw/annotate/click ANYWHERE; use OCR centers when targeting text. One action per step.
 You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotlight"}, then {"tool":"type","text":"<app name>"}, then {"tool":"press","key":"return"}. Never claim you cannot control the computer or apps.`, picW, picH)
 	history := []string{}
-	answers := []string{}
+	var finalAnswers []string
 	lastTool := ""
 	for step := 0; step < maxSteps; step++ {
 		if time.Now().After(deadline) {
@@ -335,7 +339,7 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 			// model answered in prose instead of a tool call: treat as final answer
 			cleaned := cleanAnswer(reply)
 			if cleaned != "" && !strings.Contains(reply, "{") && !strings.Contains(reply, "DSML") && !strings.Contains(reply, "<｜") && !looksLikeThoughts(cleaned) {
-				answers = append(answers, cleaned)
+				finalAnswers = append(finalAnswers, cleaned)
 				history = append(history, "final answer (prose)")
 			} else {
 				history = append(history, fmt.Sprintf("step %d: unparseable reply %q", step+1, truncRunes(reply, 80)))
@@ -346,7 +350,7 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 		tool = strings.ToLower(strings.TrimSpace(tool))
 		if tool == "" || tool == "done" || tool == "finish" {
 			if a, _ := act["answer"].(string); strings.TrimSpace(a) != "" {
-				answers = append(answers, strings.TrimSpace(a))
+				finalAnswers = append(finalAnswers, strings.TrimSpace(a))
 			}
 			break
 		}
@@ -362,7 +366,9 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 			continue
 		}
 		sendScan(name, cmd)
-		answers = append(answers, desc)
+		// action narrations are NOT user-facing answers; only an explicit
+		// done/prose reply counts. This prevents "Inspecting." from being
+		// spoken when the model fails right after the first step.
 		history = append(history, fmt.Sprintf("step %d: %s -> %s", step+1, tool, desc))
 		if tool == "sleep" {
 			time.Sleep(50 * time.Millisecond)
@@ -370,7 +376,7 @@ You have full control of the Mac. To open an app: {"tool":"hotkey","name":"spotl
 			time.Sleep(90 * time.Millisecond)
 		}
 	}
-	joined := cleanAnswer(strings.Join(answers, " "))
+	joined := cleanAnswer(strings.Join(finalAnswers, " "))
 	if joined == "" || strings.Contains(joined, "DSML") || strings.Contains(joined, "<｜") || looksLikeThoughts(joined) {
 		return "", strings.Join(history, " ; ")
 	}

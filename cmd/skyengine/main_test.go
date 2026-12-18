@@ -277,3 +277,21 @@ func TestChatWithFallbackUsesNextRoute(t *testing.T) {
 		t.Fatalf("calls first=%d second=%d", firstCalls.Load(), secondCalls.Load())
 	}
 }
+
+func TestResolveAppTargetSTTConfusions(t *testing.T) {
+	cases := map[string]string{
+		"code to desktop": "Claude",
+		"closed desktop":  "Claude",
+		"cloud":           "Claude",
+		"text edit":       "TextEdit",
+		"textedit":        "TextEdit",
+		"spot if i":       "Spotify",
+		"chat gpt":        "ChatGPT",
+	}
+	for in, want := range cases {
+		got, _, _, ok := resolveAppTarget(in, 0, 0)
+		if !ok || got != want {
+			t.Errorf("resolveAppTarget(%q) = %q,%v; want %q", in, got, ok, want)
+		}
+	}
+}

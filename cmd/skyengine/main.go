@@ -1830,10 +1830,14 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// and never depend on STT/LLM wording.
 	if answer == "" && dc != nil {
 		low := strings.ToLower(strings.TrimSpace(prompt))
-		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just "}
-		for _, f := range fillers {
-			for strings.HasPrefix(low, f) {
-				low = strings.TrimSpace(strings.TrimPrefix(low, f))
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
+		for changed := true; changed; {
+			changed = false
+			for _, f := range fillers {
+				if strings.HasPrefix(low, f) {
+					low = strings.TrimSpace(strings.TrimPrefix(low, f))
+					changed = true
+				}
 			}
 		}
 		low = strings.TrimRight(low, ".!? ")
@@ -1864,10 +1868,14 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	// "Claude" as "closed"; the app-name fuzzy matcher handles that.
 	if answer == "" && dc != nil {
 		low := strings.ToLower(strings.TrimSpace(prompt))
-		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just "}
-		for _, f := range fillers {
-			for strings.HasPrefix(low, f) {
-				low = strings.TrimSpace(strings.TrimPrefix(low, f))
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "would you ", "i want you to ", "go and ", "just ", "also ", "now "}
+		for changed := true; changed; {
+			changed = false
+			for _, f := range fillers {
+				if strings.HasPrefix(low, f) {
+					low = strings.TrimSpace(strings.TrimPrefix(low, f))
+					changed = true
+				}
 			}
 		}
 		low = strings.TrimRight(low, ".!? ")
@@ -2754,6 +2762,7 @@ func resolveAppTarget(target string, picW, picH int) (string, int, int, bool) {
 	// common STT confusions for app names ("close Claude" -> "closed cloud")
 	aliases := map[string]string{
 		"closed": "claude", "cloud": "claude", "claud": "claude", "clawed": "claude", "clot": "claude",
+		"clause": "claude", "code to": "claude", "code two": "claude", "code 2": "claude", "code the": "claude",
 		"chat gpt": "chatgpt", "chatgbt": "chatgpt", "chad gpt": "chatgpt",
 		"code x": "codex", "kodex": "codex",
 		"vs code": "visual studio code", "vscode": "visual studio code",
