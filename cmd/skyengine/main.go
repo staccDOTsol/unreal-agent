@@ -2284,10 +2284,12 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				}
 				return false
 			}
+			// Keep each event to <=119 updates: the app chokes/closes the data
+			// channel on giant timestamp-blast batches (~321 updates before).
 			center := estimate()
 			span := int64(35)
 			if !sideEffect {
-				span = 160
+				span = 59
 			}
 			sendBatch(prefix, center-span, center+span)
 			okNow := waitOK(450 * time.Millisecond)
@@ -2296,7 +2298,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				center = estimate()
 				seq++
 				prefix = fmt.Sprintf("%s_%d", name, seq)
-				sendBatch(prefix, center-70, center+70)
+				sendBatch(prefix, center-59, center+59)
 				waitOK(450 * time.Millisecond)
 			}
 			appendLog(dcPath, "send draw "+name)
