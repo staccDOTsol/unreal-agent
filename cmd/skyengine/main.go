@@ -1363,6 +1363,7 @@ func main() {
 	go laneViewsLoop()
 	go startAdmin()
 	go startPhoneServer()
+	go startVPIOListener()
 	go func() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
@@ -3438,11 +3439,18 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 		logf(`{"mic_decode_error":%q,"pkts":%d}`, err.Error(), len(pkts))
 		return
 	}
-	_ = os.WriteFile("/tmp/sky_last_utt.wav", []byte(wav), 0o666)
-	rms := wavRMS([]byte(wav))
-	logf(`{"utt_debug":true,"pkts":%d,"dur_ms":%d,"raw_rms":%d,"proc_rms":%d}`, len(pkts), durMs, rawRms, rms)
+	handleUtteranceWav([]byte(wav), durMs, allowWaitDC, rawRms, len(pkts))
+}
+
+// handleUtteranceWav is the STT + dispatch path shared by the app mic
+// (Opus RTP) and the VoiceProcessingIO barge-in stream (16k WAV).
+func handleUtteranceWav(wavBytes []byte, durMs int64, allowWaitDC bool, rawRms int, pktCount int) {
+	wav := string(wavBytes)
+	_ = os.WriteFile("/tmp/sky_last_utt.wav", wavBytes, 0o666)
+	rms := wavRMS(wavBytes)
+	logf(`{"utt_debug":true,"pkts":%d,"dur_ms":%d,"raw_rms":%d,"proc_rms":%d}`, pktCount, durMs, rawRms, rms)
 	if rms < 35 {
-		logf(`{"mic_rms_low":true,"rms":%d,"pkts":%d}`, rms, len(pkts))
+		logf(`{"mic_rms_low":true,"rms":%d,"pkts":%d}`, rms, pktCount)
 		return
 	}
 	t0 := time.Now()
@@ -3485,17 +3493,17 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	_ = src
 	text = normalizeTranscript(text)
 	if isNonSpeechText(text) {
-		logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
+		logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, pktCount, sttMs)
 		return
 	}
 	if !regexp.MustCompile(`[A-Za-z0-9]`).MatchString(text) {
-		logf(`{"stt_dropped":%q,"rms":%d,"why":"punct","pkts":%d}`, text, rms, len(pkts))
+		logf(`{"stt_dropped":%q,"rms":%d,"why":"punct","pkts":%d}`, text, rms, pktCount)
 		return
 	}
 	fillerLow := strings.ToLower(strings.Trim(strings.TrimSpace(text), ".!?, "))
 	switch fillerLow {
 	case "mm-hmm", "mm hmm", "mhm", "mhmm", "uh-huh", "uh huh", "uhhuh", "hmm", "hm", "um", "umm", "uh", "uhh", "mm", "m", "huh", "ha", "ah", "ahh", "ahhh", "oh", "ooh", "ugh", "ughh", "eh", "ehh", "yo", "wow", "whoa", "you", "the", "a", "an", "and", "so", "to", "me", "my", "is", "it", "i", "we", "they", "he", "she", "this", "that":
-		logf(`{"stt_dropped":%q,"rms":%d,"why":"filler","pkts":%d}`, text, rms, len(pkts))
+		logf(`{"stt_dropped":%q,"rms":%d,"why":"filler","pkts":%d}`, text, rms, pktCount)
 		return
 	}
 	micMu.Lock()
@@ -3519,7 +3527,7 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 		}
 		waited = dc != nil
 	}
-	logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d,"waited_dc":%v,"src":%q}`, text, rms, sttMs, len(pkts), waited, src)
+	logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d,"waited_dc":%v,"src":%q}`, text, rms, sttMs, pktCount, waited, src)
 	micMu.Lock()
 	wasBarge := ttsBusy || time.Now().Before(ttsUntil)
 	micBusy = false
