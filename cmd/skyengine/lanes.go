@@ -107,7 +107,7 @@ func laneLabels() []string { return []string{"TL", "TR", "BL", "BR"} }
 
 func laneOCRFromObs(obs screenObs, q int) []string {
 	seen := map[string]bool{}
-	var out []string
+	out := []string{}
 	for _, it := range obs.Items {
 		if quadrantOfNorm(it.NX, it.NY) != q {
 			continue
@@ -142,7 +142,7 @@ func laneAppsFromWindows(wi skyWindowsInfo, q int) []string {
 		}
 	}
 	seen := map[string]bool{}
-	var apps []string
+	apps := []string{}
 	for _, w := range wi.Windows {
 		if w.W < 40 || w.H < 40 {
 			continue

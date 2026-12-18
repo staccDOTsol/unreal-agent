@@ -370,6 +370,11 @@ func cleanAnswer(s string) string {
 	return s
 }
 
+var (
+	dsmlInvokeRE = regexp.MustCompile(`invoke\s+name="([^"]+)"`)
+	dsmlParamRE  = regexp.MustCompile(`parameter\s+name="([^"]+)"[^>]*>([^<]*)`)
+)
+
 func extractActionJSON(reply string) map[string]any {
 	s := strings.TrimSpace(reply)
 	if i := strings.Index(s, "{"); i >= 0 {
@@ -379,6 +384,24 @@ func extractActionJSON(reply string) map[string]any {
 	}
 	var m map[string]any
 	if json.Unmarshal([]byte(s), &m) == nil {
+		return m
+	}
+	// Some model routes fall back to DSML/function-call markup instead of the
+	// requested JSON object; parse the invoke/parameter tags so tool calls still
+	// work instead of dropping the turn.
+	if inv := dsmlInvokeRE.FindStringSubmatch(reply); len(inv) == 2 {
+		m = map[string]any{"tool": strings.TrimSpace(inv[1])}
+		stringKeys := map[string]bool{"target": true, "app": true, "text": true, "answer": true, "key": true, "character": true, "name": true, "button": true, "shape": true, "color": true, "canvas_id": true, "title": true}
+		for _, pm := range dsmlParamRE.FindAllStringSubmatch(reply, -1) {
+			k, v := strings.TrimSpace(pm[1]), strings.TrimSpace(pm[2])
+			if !stringKeys[k] {
+				if n, err := strconv.ParseFloat(v, 64); err == nil {
+					m[k] = n
+					continue
+				}
+			}
+			m[k] = v
+		}
 		return m
 	}
 	return nil
@@ -585,6 +608,18 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 		}
 	}
 	joined := cleanAnswer(strings.Join(finalAnswers, " "))
+	if joined == "" && len(history) > 0 {
+		// Model stopped without a done answer; synthesize one from the context
+		// it gathered instead of falling back to a blind/refusal answer.
+		sys := "You are divebar, a concise voice assistant. Using the lane views and gathered actions, answer the user in ONE short spoken sentence (max 20 words). No markdown, no tool calls."
+		user := fmt.Sprintf("Goal: %s\nLane-wise views:\n%s\nGathered context:\n%s", goal, laneViewsSummary(8), strings.Join(history, "\n"))
+		if ca, err := llmChat(sys, user); err == nil {
+			ca = cleanAnswer(ca)
+			if ca != "" && !looksLikeToolJunk(ca) && !looksLikeRefusal(ca) && !looksLikeThoughts(ca) && !strings.Contains(ca, "DSML") {
+				joined = ca
+			}
+		}
+	}
 	if joined == "" || looksLikeToolJunk(joined) || len([]rune(joined)) > 420 || strings.Contains(joined, "DSML") || strings.Contains(joined, "｜") || looksLikeThoughts(joined) {
 		return "", strings.Join(history, " ; ")
 	}

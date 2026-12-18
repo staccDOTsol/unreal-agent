@@ -363,3 +363,16 @@ func TestNormalizeTranscript(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractActionJSONDSML(t *testing.T) {
+	reply := "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"read\">\n<｜｜DSML｜｜ parameter name=\"target\" string=\"true\">OpenCode</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>"
+	act := extractActionJSON(reply)
+	if act == nil || act["tool"] != "read" || act["target"] != "OpenCode" {
+		t.Fatalf("DSML parse failed: %#v", act)
+	}
+	reply2 := "<｜｜DSML｜｜ invoke name=\"click\">\n<parameter name=\"x\">512</parameter>\n<parameter name=\"y\">330</parameter>\n</invoke>"
+	act2 := extractActionJSON(reply2)
+	if act2 == nil || act2["tool"] != "click" || act2["x"] != float64(512) || act2["y"] != float64(330) {
+		t.Fatalf("DSML numeric parse failed: %#v", act2)
+	}
+}
