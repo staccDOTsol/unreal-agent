@@ -2787,7 +2787,7 @@ func queueSpeechLocked() {
 	micPackets = nil
 }
 
-const vadSpeechRMS = 110
+const vadSpeechRMS = 140
 
 // vadRMS decodes the trailing ~500ms of mic Opus packets with no dynamics
 // processing and returns the raw RMS, used to detect speech vs ambient noise
@@ -2824,6 +2824,7 @@ func vadRMS(pkts [][]byte) (int, error) {
 // words in half and produced punctuation-only transcripts).
 func micLoop() {
 	idleTicks := 0
+	loudTicks := 0
 	for {
 		time.Sleep(160 * time.Millisecond)
 		micMu.Lock()
@@ -2875,6 +2876,7 @@ func micLoop() {
 
 		if !wasSpeech {
 			if !speak {
+				loudTicks = 0
 				idleTicks++
 				if rms > 18 {
 					logf(`{"vad_lvl":true,"rms":%d}`, rms)
@@ -2889,6 +2891,14 @@ func micLoop() {
 				micMu.Unlock()
 				continue
 			}
+			// require 2 consecutive loud windows so isolated noises/clicks
+			// don't open phantom utterances; the pre-roll below still captures
+			// the first ~160ms of speech that occurred before confirmation.
+			loudTicks++
+			if loudTicks < 2 {
+				continue
+			}
+			loudTicks = 0
 			micMu.Lock()
 			if time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) || micBusy {
 				micMu.Unlock()
@@ -2967,6 +2977,10 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	_ = os.WriteFile("/tmp/sky_last_utt.wav", []byte(wav), 0o666)
 	rms := wavRMS([]byte(wav))
 	logf(`{"utt_debug":true,"pkts":%d,"dur_ms":%d,"raw_rms":%d,"proc_rms":%d}`, len(pkts), durMs, rawRms, rms)
+	if rms < 70 {
+		logf(`{"mic_rms_low":true,"rms":%d,"pkts":%d}`, rms, len(pkts))
+		return
+	}
 	t0 := time.Now()
 	text := strings.TrimSpace(whisperWav(wav))
 	sttMs := time.Since(t0).Milliseconds()
