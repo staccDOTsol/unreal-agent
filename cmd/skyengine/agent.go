@@ -479,7 +479,7 @@ Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> 
 {"tool":"polyline","points":["x,y","x,y",...],"color":"red","width":6}
 {"tool":"canvas","canvas_id":"<id>","title":"<title>","origin":[<x>,<y>]}
 {"tool":"done","answer":"<one short spoken sentence, max 20 words>"}
-Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when clicking text. One action per step. The lane-wise views below already organize both Macs' visible space into quadrant lanes with apps and visible text; use read to zoom into a specific app/window when needed. Never claim you cannot control the computer or apps. Only output the JSON object for the NEXT single action; finish with {"tool":"done","answer":"<short result>"}.`, lane, picW, picH)
+Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when clicking text. One action per step. The lane-wise views below already organize both Macs' visible space into quadrant lanes with apps and visible text; answer directly from them when they contain the answer. Be fast: use at most 2 read calls per turn and never re-read the same app/window; keep the whole turn under 5 steps. Never claim you cannot control the computer or apps. Only output the JSON object for the NEXT single action; finish with {"tool":"done","answer":"<short result>"}.`, lane, picW, picH)
 	history := []string{}
 	var finalAnswers []string
 	lastTool := ""
@@ -527,6 +527,7 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 			sb.WriteString("Use the earlier conversation context for follow-ups, but verify current visible state when relevant.\n")
 		}
 		reply, err := agentLLMWithHistory(historyMsgs, system, sb.String())
+		_ = reply
 		if err != nil {
 			history = append(history, "model error: "+err.Error())
 			break
@@ -545,11 +546,22 @@ Coordinates are picture pixels (0..%d, 0..%d) on this Mac; use OCR centers when 
 		}
 		tool, _ := act["tool"].(string)
 		tool = strings.ToLower(strings.TrimSpace(tool))
+		logf(`{"agent_step":true,"lane":%q,"step":%d,"tool":%q,"goal":%q}`, lane, step+1, tool, truncRunes(goal, 80))
 		if tool == "" || tool == "done" || tool == "finish" {
 			if a, _ := act["answer"].(string); strings.TrimSpace(a) != "" {
 				finalAnswers = append(finalAnswers, strings.TrimSpace(a))
 			}
 			break
+		}
+		readCount := 0
+		for _, h := range history {
+			if strings.HasPrefix(h, "step ") && strings.Contains(h, ": read ") {
+				readCount++
+			}
+		}
+		if readCount >= 2 && (tool == "read" || tool == "look") {
+			history = append(history, fmt.Sprintf("step %d: read skipped (already read 2 windows this turn; answer from lane views)", step+1))
+			continue
 		}
 		switch tool {
 		case "read", "look":

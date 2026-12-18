@@ -185,8 +185,7 @@ var (
 	speechSilentTicks int
 	speechStartedAt   time.Time
 	// utterances salvaged when the app closes a session mid/right-after speech
-	pendingSpeech   [][]byte
-	pendingSpeechMs int64
+	pendingSpeechQueue []pendingUtterance
 )
 
 func nextAttempt() int { attemptMu.Lock(); attemptN++; n := attemptN; attemptMu.Unlock(); return n }
@@ -2603,7 +2602,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		}
 		sendScan("clr", map[string]any{"type": "computer.annotations.clear"})
 		if wantAgent {
-			ans, summary := runComputerUse(agentPrompt, sendScan, 10)
+			ans, summary := runComputerUse(agentPrompt, sendScan, 6)
 			appendLog(dcPath, "agent: "+summary)
 			if strings.TrimSpace(ans) == "" {
 				// fallback to deterministic tool router if the model failed
@@ -3115,6 +3114,25 @@ func whisperCLIWav(wav string) string {
 	return strings.TrimSpace(text)
 }
 
+type pendingUtterance struct {
+	pkts [][]byte
+	ms   int64
+}
+
+func enqueuePendingSpeechLocked(pkts [][]byte, ms int64) {
+	if len(pkts) < 15 {
+		return
+	}
+	cp := append([][]byte(nil), pkts...)
+	if len(cp) > 600 {
+		cp = cp[len(cp)-600:]
+	}
+	pendingSpeechQueue = append(pendingSpeechQueue, pendingUtterance{pkts: cp, ms: ms})
+	if len(pendingSpeechQueue) > 4 {
+		pendingSpeechQueue = pendingSpeechQueue[len(pendingSpeechQueue)-4:]
+	}
+}
+
 // queueSpeechLocked preserves an in-progress utterance when the app closes
 // the session/peer-connection right after the user stops speaking, so the
 // turn can still be transcribed and answered on the next connection.
@@ -3124,8 +3142,7 @@ func queueSpeechLocked() {
 		if len(pkts) > 600 {
 			pkts = pkts[len(pkts)-600:]
 		}
-		pendingSpeech = pkts
-		pendingSpeechMs = time.Since(speechStartedAt).Milliseconds()
+		enqueuePendingSpeechLocked(pkts, time.Since(speechStartedAt).Milliseconds())
 	}
 	speechOn = false
 	speechPackets = nil
@@ -3185,20 +3202,18 @@ func micLoop() {
 			micMu.Unlock()
 			continue
 		}
-		if len(pendingSpeech) >= 15 && !micBusy {
+		if len(pendingSpeechQueue) > 0 && !micBusy {
 			if ttsBusy || time.Now().Before(ttsUntil) {
 				// A previous turn's reply is still being spoken; keep the queued
 				// follow-up until TTS finishes instead of colliding with it.
 				micMu.Unlock()
 				continue
 			}
-			pp := pendingSpeech
-			pm := pendingSpeechMs
-			pendingSpeech = nil
-			pendingSpeechMs = 0
+			item := pendingSpeechQueue[0]
+			pendingSpeechQueue = pendingSpeechQueue[1:]
 			micMu.Unlock()
-			logf(`{"pending_speech_processed":true,"pkts":%d,"ms":%d}`, len(pp), pm)
-			processUtterance(pp, pm, true)
+			logf(`{"pending_speech_processed":true,"pkts":%d,"ms":%d,"left":%d}`, len(item.pkts), item.ms, len(pendingSpeechQueue))
+			processUtterance(item.pkts, item.ms, true)
 			continue
 		}
 		if len(micPackets) < 8 {
@@ -3303,11 +3318,11 @@ func micLoop() {
 		durMs := time.Since(speechStartedAt).Milliseconds()
 		if micBusy && !ttsHeld && len(pkts) >= 15 {
 			// The agent is still working on the previous turn. Keep this whole
-			// utterance instead of dropping it; it runs as soon as the lane is free.
-			pendingSpeech = pkts
-			pendingSpeechMs = durMs
+			// utterance in FIFO order instead of dropping it; queued utterances
+			// run in order as soon as the lane is free and TTS is done.
+			enqueuePendingSpeechLocked(pkts, durMs)
 			micMu.Unlock()
-			logf(`{"speech_queued_busy":true,"pkts":%d,"ms":%d}`, len(pkts), durMs)
+			logf(`{"speech_queued_busy":true,"pkts":%d,"ms":%d,"queued":%d}`, len(pkts), durMs, len(pendingSpeechQueue))
 			continue
 		}
 		micMu.Unlock()
