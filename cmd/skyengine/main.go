@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
@@ -782,6 +783,9 @@ func handleSignal(w http.ResponseWriter, r *http.Request) {
 					latestVideoRtp = pkt.Timestamp
 					haveVideoPkt = true
 					videoMu.Unlock()
+					if len(pkt.Payload) > 0 {
+						h264OnRTP(pkt.Payload, pkt.Marker)
+					}
 				}
 				if !isAudio && pkt != nil && n < 3 {
 					extHex := ""
@@ -1307,11 +1311,22 @@ func readVariantIndex() int {
 
 func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 	t0 := time.Now()
-	if err := exec.Command("say", "-v", "Samantha", "-o", "/tmp/sky_tts.aiff", text).Run(); err != nil {
-		logf(`{"tts_say_error":%q}`, err.Error())
-		return
+	playPath := "/tmp/sky_tts_mlx.wav"
+	backend := "mlx"
+	if data, err := mlxTTSWav(text); err == nil && len(data) > 500 {
+		if werr := os.WriteFile(playPath, data, 0o644); werr != nil {
+			logf(`{"tts_write_file_error":%q}`, werr.Error())
+		}
+	} else {
+		// fallback: macOS say (only if the MLX audio server is unavailable)
+		backend = "say"
+		playPath = "/tmp/sky_tts.aiff"
+		if serr := exec.Command("say", "-v", "Samantha", "-r", "195", "-o", playPath, text).Run(); serr != nil {
+			logf(`{"tts_say_error":%q}`, serr.Error())
+			return
+		}
 	}
-	if err := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", "/tmp/sky_tts.aiff", "-ar", "48000", "-ac", "2", "-c:a", "libopus", "-b:a", "32k", "-frame_duration", "20", "-f", "ogg", "/tmp/sky_tts.opus").Run(); err != nil {
+	if err := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", playPath, "-ar", "48000", "-ac", "2", "-c:a", "libopus", "-b:a", "32k", "-frame_duration", "20", "-f", "ogg", "/tmp/sky_tts.opus").Run(); err != nil {
 		logf(`{"tts_ffmpeg_error":%q}`, err.Error())
 		return
 	}
@@ -1329,22 +1344,44 @@ func playTTS(text string, tr *webrtc.TrackLocalStaticSample) {
 			audioPkts++
 		}
 	}
-	ttsUntil = time.Now().Add(time.Duration(audioPkts)*20*time.Millisecond + 250*time.Millisecond)
-	logf(`{"tts_start":true,"synth_ms":%d,"packets":%d,"text":%q}`, time.Since(t0).Milliseconds(), audioPkts, text)
+	duration := time.Duration(audioPkts) * 20 * time.Millisecond
+	ttsUntil = time.Now().Add(duration + 600*time.Millisecond)
+	logf(`{"tts_start":true,"backend":%q,"synth_ms":%d,"packets":%d,"text":%q}`, backend, time.Since(t0).Milliseconds(), audioPkts, text)
+	// Audible host playback: the Skydive app's remote-audio playback never
+	// produced sound on mac1, so play the same synthesized file locally.
+	playDone := make(chan error, 1)
+	go func() {
+		err := exec.Command("afplay", "-v", "1.5", playPath).Run()
+		if err != nil {
+			// fall back to the logged-in user's audio session
+			err = exec.Command("su", "stacc", "-c", "afplay -v 1.5 "+playPath).Run()
+		}
+		playDone <- err
+	}()
 	sent := 0
 	for _, pkt := range packets {
 		if len(pkt) == 0 || bytes.HasPrefix(pkt, []byte("OpusHead")) || bytes.HasPrefix(pkt, []byte("OpusTags")) {
 			continue
 		}
-		if err := tr.WriteSample(media.Sample{Data: pkt, Duration: 20 * time.Millisecond}); err != nil {
-			logf(`{"tts_write_error":%q}`, err.Error())
-			return
+		if tr != nil {
+			if err := tr.WriteSample(media.Sample{Data: pkt, Duration: 20 * time.Millisecond}); err != nil {
+				logf(`{"tts_write_error":%q}`, err.Error())
+			}
 		}
 		sent++
 		time.Sleep(20 * time.Millisecond)
 	}
-	ttsUntil = time.Now().Add(time.Duration(sent)*20*time.Millisecond + 250*time.Millisecond)
-	logf(`{"tts_sent":%d,"text":%q}`, sent, text)
+	var playErr error
+	select {
+	case playErr = <-playDone:
+	case <-time.After(duration + 4*time.Second):
+		playErr = fmt.Errorf("afplay timeout")
+	}
+	if playErr != nil {
+		logf(`{"tts_play_error":%q}`, playErr.Error())
+	}
+	ttsUntil = time.Now().Add(250 * time.Millisecond)
+	logf(`{"tts_sent":%d,"text":%q,"play_ms":%d}`, sent, text, time.Since(t0).Milliseconds())
 }
 
 func parseOggPackets(data []byte) [][]byte {
@@ -1825,6 +1862,55 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	forcedAnswer = ""
 	suiteMu.Unlock()
 	tools, toolAnswer := planTools(prompt)
+	// Deterministic light smalltalk: short, instant, and prevents long
+	// "You're welcome! ..." replies that loop and block the mic.
+	if answer == "" && dc != nil {
+		low := strings.ToLower(strings.TrimSpace(prompt))
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please "}
+		for changed := true; changed; {
+			changed = false
+			for _, f := range fillers {
+				if strings.HasPrefix(low, f) {
+					low = strings.TrimSpace(strings.TrimPrefix(low, f))
+					changed = true
+				}
+			}
+		}
+		low = strings.Join(strings.Fields(strings.ReplaceAll(low, ",", " ")), " ")
+		low = strings.Trim(low, ".!? ")
+		switch low {
+		case "thank you", "thanks", "thanks a lot", "thank you so much", "thanks so much", "cheers", "thx", "appreciate it", "many thanks":
+			answer = "Anytime."
+			appendLog(dcPath, "smalltalk: thanks")
+		case "hello", "hi", "hey", "hello skydive", "hi skydive", "hey skydive", "hello divebar", "hi divebar", "hey divebar", "hello there", "hi there":
+			answer = "Hey! What can I do for you?"
+			appendLog(dcPath, "smalltalk: greeting")
+		}
+	}
+	// Deterministic screen query: answer straight from OCR on the frame we
+	// decoded from Skydive's video stream (no LLM round-trip, and works even
+	// when screencapture lacks TCC permission).
+	if answer == "" && dc != nil {
+		low := strings.ToLower(strings.TrimSpace(prompt))
+		fillers := []string{"hey skydive, ", "hey skydive ", "skydive, ", "skydive ", "hey divebar, ", "hey divebar ", "divebar, ", "divebar ", "please ", "can you ", "could you ", "just "}
+		for changed := true; changed; {
+			changed = false
+			for _, f := range fillers {
+				if strings.HasPrefix(low, f) {
+					low = strings.TrimSpace(strings.TrimPrefix(low, f))
+					changed = true
+				}
+			}
+		}
+		low = strings.Join(strings.Fields(strings.ReplaceAll(low, ",", " ")), " ")
+		low = strings.Trim(low, ".!? ")
+		screenRE := regexp.MustCompile(`^(?:what(?:'s| is)? (?:on|showing on|visible on) my screen|what do you see|what can you see|read my screen|look at my screen|describe my screen|what am i looking at)$`)
+		if screenRE.MatchString(low) {
+			obs := observeScreen()
+			answer = summarizeObs(obs)
+			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d", obs.App, len(obs.Items)))
+		}
+	}
 	// Deterministic "open/launch <app>": resolve against installed apps and
 	// launch directly so voice commands like "just open textedit" are instant
 	// and never depend on STT/LLM wording.
@@ -1990,10 +2076,10 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	if answer == "" && !wantAgent {
 		// near-realtime voice path: local 9B (fast) -> gateway -> Cairn -> divebar
-		if ca, err := llmChat("You are divebar, a concise voice assistant. Answer naturally in 1-3 short sentences, no markdown, no code, no JSON, no tool calls, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
+		if ca, err := llmChat("You are divebar, a concise voice assistant. Reply in ONE short spoken sentence (max 14 words). No markdown, no code, no JSON, no tool calls, no <|...|> or DSML tokens.", prompt); err == nil && strings.TrimSpace(ca) != "" {
 			ca = cleanAnswer(ca)
 			if ca != "" && !looksLikeToolJunk(ca) && len([]rune(ca)) <= 420 && !strings.Contains(ca, "DSML") && !strings.Contains(ca, "<｜") {
-				answer = ca
+				answer = shortenSpoken(ca, 150)
 				appendLog(dcPath, "fast_answer")
 			} else {
 				appendLog(dcPath, "fast_answer_rejected: "+truncRunes(ca, 120))
@@ -2079,6 +2165,28 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 	}
 	if !wantAgent {
 		appendLog(dcPath, "answer: "+answer)
+	}
+	var ttsOnce sync.Once
+	launchTTS := func() {
+		ttsOnce.Do(func() {
+			if strings.TrimSpace(answer) == "" {
+				return
+			}
+			gen := turnGen.Add(1)
+			tr := audioTrack
+			go func(text string) {
+				playTTS(text, tr)
+				// undraw both screens once the answer has been spoken
+				if turnGen.Load() == gen {
+					clearAnnotations(dc)
+				}
+			}(answer)
+		})
+	}
+	// Non-agent answers are final already: start TTS synthesis/playback now so
+	// it overlaps the ink drawing instead of waiting for it to finish.
+	if !wantAgent {
+		launchTTS()
 	}
 	if dc != nil {
 		ts := latestFrameNTPms()
@@ -2209,6 +2317,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			}
 			answer = strings.TrimSpace(ans)
 			appendLog(dcPath, "answer: "+answer)
+			launchTTS()
 		} else {
 			for _, t := range tools {
 				sendScan(t.Name, t.Command, false)
@@ -2239,26 +2348,10 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		appendLog(dcPath, "send label: "+string(lb))
 		_ = dc.SendText(string(lb))
 	}
-	gen := turnGen.Add(1)
-	if audioTrack != nil {
-		go func() {
-			playTTS(answer, audioTrack)
-			// undraw both screens once the answer has been spoken
-			if turnGen.Load() == gen {
-				clearAnnotations(dc)
-			}
-		}()
-	} else {
-		go func() {
-			time.Sleep(6 * time.Second)
-			if turnGen.Load() == gen {
-				clearAnnotations(dc)
-			}
-		}()
-	}
+	launchTTS()
 	micMu.Lock()
 	micPackets = nil
-	micCooldown = time.Now().Add(250 * time.Millisecond)
+	micCooldown = time.Now().Add(200 * time.Millisecond)
 	micMu.Unlock()
 }
 
@@ -2431,7 +2524,157 @@ func whisperModelPath() string {
 	return "/Users/stacc/fullstacc-factory/models/ggml-large-v3-turbo-q5_0.bin"
 }
 
+// mlxSTTWav transcribes via the local MLX audio server (Nemotron 3.5
+// streaming 0.6B by default): ~50ms warm latency and much better accuracy
+// than Whisper on names/numbers.
+func mlxSTTWav(wav string) (string, bool) {
+	base := envOr("SKY_AUDIO_SERVER", "http://127.0.0.1:8180")
+	req, err := http.NewRequest(http.MethodPost, base+"/stt", strings.NewReader(wav))
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Content-Type", "audio/wav")
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	var out struct {
+		Text string  `json:"text"`
+		Ms   float64 `json:"ms"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return "", false
+	}
+	return strings.TrimSpace(out.Text), true
+}
+
+// mlxTTSWav synthesizes speech via the local MLX TTS server (Soprano 80M).
+func mlxTTSWav(text string) ([]byte, error) {
+	base := envOr("SKY_AUDIO_SERVER", "http://127.0.0.1:8180")
+	body, _ := json.Marshal(map[string]string{"text": text})
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Post(base+"/tts", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("tts status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 100 {
+		return nil, fmt.Errorf("tts short response")
+	}
+	return data, nil
+}
+
+// whisperServerWav transcribes via a persistent whisper-server (model stays
+// loaded, ~0.3-0.5s faster than spawning whisper-cli per turn). ok=false means
+// the server is unavailable and the caller should fall back to whisper-cli.
+func whisperServerWav(wav string) (string, bool) {
+	base := envOr("SKY_WHISPER_SERVER", "http://127.0.0.1:8178")
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("file", "audio.wav")
+	if err != nil {
+		return "", false
+	}
+	if _, err := fw.Write([]byte(wav)); err != nil {
+		return "", false
+	}
+	_ = mw.WriteField("response_format", "verbose_json")
+	_ = mw.WriteField("temperature", "0.0")
+	_ = mw.WriteField("language", "en")
+	_ = mw.Close()
+	req, err := http.NewRequest(http.MethodPost, base+"/inference", &body)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", false
+	}
+	var parsed struct {
+		Text     string `json:"text"`
+		Segments []struct {
+			Text         string  `json:"text"`
+			NoSpeechProb float64 `json:"no_speech_prob"`
+			AvgLogProb   float64 `json:"avg_logprob"`
+			Words        []struct {
+				Word        string  `json:"word"`
+				Probability float64 `json:"probability"`
+			} `json:"words"`
+		} `json:"segments"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return "", false
+	}
+	text := strings.TrimSpace(parsed.Text)
+	if text == "" {
+		var sb strings.Builder
+		for _, sg := range parsed.Segments {
+			sb.WriteString(sg.Text)
+		}
+		text = strings.TrimSpace(sb.String())
+	}
+	if len(parsed.Segments) > 0 {
+		maxNoSpeech := 0.0
+		sumLog := 0.0
+		probSum := 0.0
+		probN := 0
+		wordRE := regexp.MustCompile(`[A-Za-z0-9]`)
+		for _, sg := range parsed.Segments {
+			if sg.NoSpeechProb > maxNoSpeech {
+				maxNoSpeech = sg.NoSpeechProb
+			}
+			sumLog += sg.AvgLogProb
+			for _, w := range sg.Words {
+				wt := strings.TrimSpace(w.Word)
+				if wt == "" || !wordRE.MatchString(wt) {
+					continue
+				}
+				probSum += w.Probability
+				probN++
+			}
+		}
+		avgLog := sumLog / float64(len(parsed.Segments))
+		if maxNoSpeech > 0.55 || avgLog < -0.85 {
+			logf(`{"stt_noise":%q,"no_speech":%.2f,"avg_logprob":%.2f}`, text, maxNoSpeech, avgLog)
+			return "", true
+		}
+		if probN > 0 && probSum/float64(probN) < 0.35 {
+			logf(`{"stt_noise":%q,"avg_p":%.2f}`, text, probSum/float64(probN))
+			return "", true
+		}
+	}
+	return text, true
+}
+
 func whisperWav(wav string) string {
+	if text, ok := mlxSTTWav(wav); ok {
+		return text
+	}
+	if text, ok := whisperServerWav(wav); ok {
+		return text
+	}
 	model := whisperModelPath()
 	dir, err := os.MkdirTemp("", "sky-whisper-")
 	if err != nil {
@@ -2544,7 +2787,7 @@ func queueSpeechLocked() {
 	micPackets = nil
 }
 
-const vadSpeechRMS = 70
+const vadSpeechRMS = 110
 
 // vadRMS decodes the trailing ~500ms of mic Opus packets with no dynamics
 // processing and returns the raw RMS, used to detect speech vs ambient noise
@@ -2582,7 +2825,7 @@ func vadRMS(pkts [][]byte) (int, error) {
 func micLoop() {
 	idleTicks := 0
 	for {
-		time.Sleep(220 * time.Millisecond)
+		time.Sleep(160 * time.Millisecond)
 		micMu.Lock()
 		if time.Now().Before(ttsUntil) || time.Now().Before(micCooldown) {
 			// drop our own TTS/echo tail
@@ -2659,8 +2902,8 @@ func micLoop() {
 			// segment; the 500ms detection window alone would clip its first
 			// words. Leading silence is harmless to whisper.
 			pre := len(micPackets)
-			if pre > 120 {
-				pre = 120
+			if pre > 60 {
+				pre = 60
 			}
 			speechPackets = append([][]byte(nil), micPackets[len(micPackets)-pre:]...)
 			micMu.Unlock()
@@ -2678,9 +2921,9 @@ func micLoop() {
 		micMu.Lock()
 		speechSilentTicks++
 		silent := speechSilentTicks
-		if silent < 2 {
+		if silent < 3 {
 			micMu.Unlock()
-			continue // wait ~500ms of silence so trailing words aren't clipped
+			continue // wait ~480ms of silence so natural pauses don't clip words
 		}
 		if !speechOn {
 			micMu.Unlock()
@@ -2733,6 +2976,12 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	}
 	if !regexp.MustCompile(`[A-Za-z0-9]`).MatchString(text) {
 		logf(`{"stt_dropped":%q,"rms":%d,"why":"punct","pkts":%d}`, text, rms, len(pkts))
+		return
+	}
+	fillerLow := strings.ToLower(strings.Trim(strings.TrimSpace(text), ".!?, "))
+	switch fillerLow {
+	case "mm-hmm", "mm hmm", "mhm", "mhmm", "uh-huh", "uh huh", "uhhuh", "hmm", "hm", "um", "umm", "uh", "uhh", "mm", "m", "huh", "ha", "ah", "oh":
+		logf(`{"stt_dropped":%q,"rms":%d,"why":"filler","pkts":%d}`, text, rms, len(pkts))
 		return
 	}
 	micMu.Lock()
@@ -2835,7 +3084,7 @@ func resolveAppTarget(target string, picW, picH int) (string, int, int, bool) {
 	// common STT confusions for app names ("close Claude" -> "closed cloud")
 	aliases := map[string]string{
 		"closed": "claude", "cloud": "claude", "claud": "claude", "clawed": "claude", "clot": "claude",
-		"clause": "claude", "code to": "claude", "code two": "claude", "code 2": "claude", "code the": "claude",
+		"clause": "claude", "claw": "claude", "clod": "claude", "code to": "claude", "code two": "claude", "code 2": "claude", "code the": "claude",
 		"chat gpt": "chatgpt", "chatgbt": "chatgpt", "chad gpt": "chatgpt",
 		"code x": "codex", "kodex": "codex",
 		"vs code": "visual studio code", "vscode": "visual studio code",

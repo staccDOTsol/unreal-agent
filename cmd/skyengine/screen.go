@@ -1,0 +1,181 @@
+package main
+
+import (
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+// H264 RTP depacketizer for the screen video stream Skydive sends us. The
+// engine runs as root without Screen Recording TCC on mac1, but the app's own
+// capture already has permission, so we decode its H.264 stream into a PNG for
+// OCR instead of calling screencapture.
+var (
+	h264Mu       sync.Mutex
+	h264GOP      []byte // Annex-B bytes from most recent SPS/IDR through latest AU
+	h264AU       []byte // current access unit being assembled
+	h264AUHasSPS bool
+	h264FU       []byte // in-progress FU-A NAL
+	h264Frames   int
+)
+
+func h264OnRTP(payload []byte, marker bool) {
+	if len(payload) == 0 {
+		return
+	}
+	h264Mu.Lock()
+	defer h264Mu.Unlock()
+	appendNAL := func(nal []byte) {
+		if len(nal) == 0 {
+			return
+		}
+		if nal[0]&0x1f == 7 { // SPS
+			h264AUHasSPS = true
+		}
+		h264AU = append(h264AU, 0, 0, 0, 1)
+		h264AU = append(h264AU, nal...)
+	}
+	typ := payload[0] & 0x1f
+	switch {
+	case typ >= 1 && typ <= 23:
+		appendNAL(payload)
+	case typ == 24: // STAP-A
+		b := payload[1:]
+		for len(b) >= 2 {
+			sz := int(binary.BigEndian.Uint16(b[:2]))
+			b = b[2:]
+			if sz <= 0 || sz > len(b) {
+				break
+			}
+			appendNAL(b[:sz])
+			b = b[sz:]
+		}
+	case typ == 28: // FU-A
+		if len(payload) < 3 {
+			break
+		}
+		hdr := payload[1]
+		start := hdr&0x80 != 0
+		end := hdr&0x40 != 0
+		ntype := hdr & 0x1f
+		if start {
+			h264FU = h264FU[:0]
+			h264FU = append(h264FU, (payload[0]&0xe0)|ntype)
+		}
+		if len(h264FU) > 0 {
+			h264FU = append(h264FU, payload[2:]...)
+		}
+		if end && len(h264FU) > 0 {
+			appendNAL(h264FU)
+			h264FU = h264FU[:0]
+		}
+	case typ == 25: // STAP-B (rare)
+		b := payload[3:]
+		for len(b) >= 2 {
+			sz := int(binary.BigEndian.Uint16(b[:2]))
+			b = b[2:]
+			if sz <= 0 || sz > len(b) {
+				break
+			}
+			appendNAL(b[:sz])
+			b = b[sz:]
+		}
+	}
+	if marker && len(h264AU) > 0 {
+		if h264AUHasSPS {
+			h264GOP = h264GOP[:0]
+		}
+		h264GOP = append(h264GOP, h264AU...)
+		h264AU = h264AU[:0]
+		h264AUHasSPS = false
+		h264Frames++
+		// Cap memory (~24MB = >100s at typical bitrate); trim at a start code.
+		if len(h264GOP) > 24<<20 {
+			drop := len(h264GOP) - 12<<20
+			for drop < len(h264GOP)-4 {
+				if h264GOP[drop] == 0 && h264GOP[drop+1] == 0 && h264GOP[drop+2] == 0 && h264GOP[drop+3] == 1 {
+					break
+				}
+				drop++
+			}
+			h264GOP = append(h264GOP[:0], h264GOP[drop:]...)
+		}
+	}
+}
+
+// screenFrameFromVideo decodes the latest frame in the buffered H.264 GOP to
+// path. Returns true on success.
+func screenFrameFromVideo(path string) bool {
+	h264Mu.Lock()
+	buf := append([]byte(nil), h264GOP...)
+	h264Mu.Unlock()
+	if len(buf) < 200 {
+		return false
+	}
+	src := "/tmp/sky_h264.annexb"
+	if err := os.WriteFile(src, buf, 0o600); err != nil {
+		return false
+	}
+	_ = os.Remove(path)
+	// decode all frames, overwriting the same PNG so the LAST (freshest)
+	// frame is what remains on disk.
+	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-fflags", "nobuffer",
+		"-f", "h264", "-i", src, "-vf", "scale=1600:-2", "-update", "1", path)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Run() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return false
+		}
+	case <-time.After(6 * time.Second):
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.Size() > 1000
+}
+
+func summarizeObs(obs screenObs) string {
+	if obs.App == "" && len(obs.Items) == 0 && len(obs.Windows) == 0 {
+		return "I can't read your screen right now."
+	}
+	seen := map[string]bool{}
+	var parts []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || len(s) < 2 {
+			return
+		}
+		if len([]rune(s)) > 45 {
+			s = string([]rune(s)[:45]) + "…"
+		}
+		k := strings.ToLower(s)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		parts = append(parts, s)
+	}
+	for _, it := range obs.Items {
+		add(it.Text)
+		if len(parts) >= 8 {
+			break
+		}
+	}
+	lead := "On your screen"
+	if obs.App != "" {
+		lead = "In " + obs.App + " on your screen"
+	} else if len(obs.Windows) > 0 {
+		lead = "On your screen (" + obs.Windows[0] + ")"
+	}
+	if len(parts) == 0 {
+		return lead + ", I can see the window but no readable text."
+	}
+	return lead + " I can see: " + strings.Join(parts, "; ") + "."
+}

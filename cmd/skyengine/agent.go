@@ -50,18 +50,36 @@ func pictureSize() (int, int) {
 
 func observeScreen() screenObs {
 	obs := screenObs{}
+	shot := "/tmp/sky_cu.png"
+	_ = os.Remove(shot)
+	captured := false
 	if os.Geteuid() == 0 {
 		// faster + TCC-consistent: capture as the logged-in user
-		_ = exec.Command("su", "stacc", "-c", "screencapture -x -t png /tmp/sky_cu.png").Run()
+		if exec.Command("su", "stacc", "-c", "screencapture -x -t png /tmp/sky_cu.png").Run() == nil {
+			if st, err := os.Stat(shot); err == nil && st.Size() > 1000 {
+				captured = true
+			}
+		}
 	} else {
-		_ = exec.Command("screencapture", "-x", "-t", "png", "/tmp/sky_cu.png").Run()
+		if exec.Command("screencapture", "-x", "-t", "png", shot).Run() == nil {
+			if st, err := os.Stat(shot); err == nil && st.Size() > 1000 {
+				captured = true
+			}
+		}
+	}
+	if !captured {
+		// fallback: decode the latest frame from Skydive's own video stream
+		captured = screenFrameFromVideo(shot)
+	}
+	if !captured {
+		return obs
 	}
 	ocrBin := os.Getenv("SKY_OCR")
 	if ocrBin == "" {
 		home, _ := os.UserHomeDir()
 		ocrBin = home + "/.unreal-agent/bin/skyocr"
 	}
-	out, err := exec.Command(ocrBin, "/tmp/sky_cu.png").Output()
+	out, err := exec.Command(ocrBin, shot).Output()
 	if err != nil {
 		return obs
 	}
@@ -238,6 +256,24 @@ func llmChatOld(system, user string) (string, error) {
 }
 
 var dsmlRE = regexp.MustCompile(`<[｜|][^>]*[｜|]>|<\|[^>]*\|>`)
+
+// shortenSpoken trims a spoken answer at a sentence boundary so TTS and ink
+// stay snappy.
+func shortenSpoken(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	cut := string(r[:maxRunes])
+	if i := strings.LastIndexAny(cut, ".!?"); i >= maxRunes/3 {
+		return strings.TrimSpace(cut[:i+1])
+	}
+	if i := strings.LastIndex(cut, " "); i > 0 {
+		return strings.TrimSpace(cut[:i]) + "."
+	}
+	return cut
+}
 
 func cleanAnswer(s string) string {
 	s = dsmlRE.ReplaceAllString(s, " ")
