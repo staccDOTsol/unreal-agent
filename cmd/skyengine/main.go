@@ -2523,7 +2523,7 @@ func mlxSTTWav(wav string) (string, bool) {
 		return "", false
 	}
 	req.Header.Set("Content-Type", "audio/wav")
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 6 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", false
@@ -2661,9 +2661,6 @@ func whisperWav(wav string) string {
 	if text, ok := mlxSTTWav(wav); ok {
 		return text
 	}
-	if text, ok := whisperServerWav(wav); ok {
-		return text
-	}
 	return whisperCLIWav(wav)
 }
 
@@ -2679,7 +2676,9 @@ func whisperCLIWav(wav string) string {
 		return ""
 	}
 	outPrefix := dir + "/out"
-	cmd := exec.Command("whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np", "-t", "8", "-ojf", "-of", outPrefix)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "whisper-cli", "-m", model, "-f", wavPath, "-nt", "-np", "-t", "8", "-ojf", "-of", outPrefix)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
@@ -2975,14 +2974,17 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 		return
 	}
 	t0 := time.Now()
-	text := strings.TrimSpace(whisperWav(wav))
-	// Nemotron occasionally returns empty on real but noisy/clipped speech;
-	// fall back to Whisper for those instead of dropping the turn.
-	if text == "" && rms >= 130 {
-		text = strings.TrimSpace(whisperCLIWav(wav))
-		if text != "" {
-			logf(`{"stt_fallback":"whisper","text":%q}`, text)
+	var text string
+	if mt, ok := mlxSTTWav(wav); ok {
+		text = strings.TrimSpace(mt)
+		if text == "" && rms >= 130 {
+			text = strings.TrimSpace(whisperCLIWav(wav))
+			if text != "" {
+				logf(`{"stt_fallback":"whisper","text":%q}`, text)
+			}
 		}
+	} else {
+		text = strings.TrimSpace(whisperCLIWav(wav))
 	}
 	sttMs := time.Since(t0).Milliseconds()
 	if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
