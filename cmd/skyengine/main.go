@@ -2664,6 +2664,10 @@ func whisperWav(wav string) string {
 	if text, ok := whisperServerWav(wav); ok {
 		return text
 	}
+	return whisperCLIWav(wav)
+}
+
+func whisperCLIWav(wav string) string {
 	model := whisperModelPath()
 	dir, err := os.MkdirTemp("", "sky-whisper-")
 	if err != nil {
@@ -2972,6 +2976,14 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	}
 	t0 := time.Now()
 	text := strings.TrimSpace(whisperWav(wav))
+	// Nemotron occasionally returns empty on real but noisy/clipped speech;
+	// fall back to Whisper for those instead of dropping the turn.
+	if text == "" && rms >= 130 {
+		text = strings.TrimSpace(whisperCLIWav(wav))
+		if text != "" {
+			logf(`{"stt_fallback":"whisper","text":%q}`, text)
+		}
+	}
 	sttMs := time.Since(t0).Milliseconds()
 	if text == "" || text == "[BLANK_AUDIO]" || strings.HasPrefix(text, "(") || strings.HasPrefix(text, "[") {
 		logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
