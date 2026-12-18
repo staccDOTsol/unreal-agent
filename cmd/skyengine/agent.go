@@ -282,7 +282,7 @@ Reply with ONE JSON object only, no prose, no tool-call/DSML markup, no <|...|> 
 {"tool":"scroll","dy":120,"dx":0} {"tool":"drag","x1":<int>,"y1":<int>,"x2":<int>,"y2":<int>,"button":"left"}
 {"tool":"label","x":<int>,"y":<int>,"text":"<short>"} {"tool":"fill","color":"red"}
 {"tool":"angle","degrees":<int -360..360>}
-{"tool":"move","x":<int>,"y":<int>,"speed":<optional desktop pts/s>}
+{"tool":"move","x":<int>,"y":<int>,"relative":<optional true for signed offsets>}
 {"tool":"hotkey","name":"<symbolic hotkey name, e.g. spotlight>"}
 {"tool":"polyline","points":["x,y","x,y",...],"color":"red","width":6}
 {"tool":"canvas","canvas_id":"<id>","title":"<title>","origin":[<x>,<y>]}
@@ -560,12 +560,22 @@ func actionToCommand(tool string, act map[string]any, picW, picH int) (any, stri
 		return map[string]any{"type": "computer.angle", "degrees": degrees},
 			fmt.Sprintf("Angled cursor %d degrees.", degrees)
 	case "move":
-		x := clampInt(num("x", picW/2), 2, picW-3)
-		y := clampInt(num("y", picH/2), 2, picH-3)
-		cmd := map[string]any{"type": "computer.move", "x": x, "y": y, "absolute": true}
-		if sp := num("speed", 0); sp > 0 {
-			cmd["speed"] = sp
+		// Live-verified: x/y are nested coordinate objects, not flat numbers:
+		// {"x":{"absolute":500},"y":{"absolute":300}} or {"relative":+10}.
+		x := num("x", picW/2)
+		y := num("y", picH/2)
+		rel, _ := act["relative"].(bool)
+		var xObj, yObj map[string]any
+		if rel {
+			xObj = map[string]any{"relative": x}
+			yObj = map[string]any{"relative": y}
+		} else {
+			x = clampInt(x, 0, picW-1)
+			y = clampInt(y, 0, picH-1)
+			xObj = map[string]any{"absolute": x}
+			yObj = map[string]any{"absolute": y}
 		}
+		cmd := map[string]any{"type": "computer.move", "x": xObj, "y": yObj}
 		return cmd, fmt.Sprintf("Moved cursor to %d,%d.", x, y)
 	case "hotkey":
 		// cu subcommands carry the command name in "name" and the symbolic

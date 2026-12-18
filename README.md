@@ -59,7 +59,7 @@ divebar cu agent "draw a red heart on the right and write hi at the top"
 divebar swarm "research X"   # Cairn multi-agent coordination
 ```
 
-The hijacked Skydive engine lives in `cmd/skyengine`; its admin API (`127.0.0.1:8599`) and UAT (`hack/skydive/uat.sh`, fast-fail, 40 checks) keep it honest. `docs/SKY_HIJACK.md` maps the app's full command grammar (including the remaining candidate move/hotkey/canvas/polyline payloads) against what is already wired and tested.
+The hijacked Skydive engine lives in `cmd/skyengine`; its admin API (`127.0.0.1:8599`) and UAT (`hack/skydive/uat.sh`, fast-fail, 40 checks) keep it honest. `docs/SKY_HIJACK.md` maps the app's full command grammar (including the live-verified move/hotkey/polyline/canvas payloads) against what is already wired and tested.
 
 ## Docs
 

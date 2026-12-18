@@ -28,7 +28,7 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		base = strings.TrimRight(v, "/")
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|middle|double] | dblclick x y | rightclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | scroll [dy] [dx] | drag x1 y1 x2 y2 [button] | label x y <text> | fill [color] | angle <degrees> | move <x> <y> [speed] | hotkey <symbolic> | polyline x1,y1 x2,y2 [...] [color] | canvas <id> [title] | wait <ts> | release | stop | hangup | canvaslist | confirmcancel | task <activate|dismiss|finish> <id> | act <json> | agent <goal> | raw <json>")
+		fmt.Fprintln(stderr, "usage: divebar cu obs [--png] | click x y [right|middle|double] | dblclick x y | rightclick x y | type <text> | press <key> | draw <shape> [color] | drawtext <text> | erase | clear | inspect | sleep <ms> | scroll [dy] [dx] | drag x1 y1 x2 y2 [button] | label x y <text> | fill [color] | angle <degrees> | move <x> <y> [--relative] | hotkey <symbolic> | polyline x1,y1 x2,y2 [...] [color] | canvas <id> [title] | wait <ts> | release | stop | hangup | canvaslist | confirmcancel | task <activate|dismiss|finish> <id> | act <json> | agent <goal> | raw <json>")
 		return 2
 	}
 	sub := args[0]
@@ -186,12 +186,14 @@ func cuCommand(home string, args []string, stdout, stderr io.Writer) int {
 		return cuAct(client, base, stdout, stderr, map[string]any{"name": "angle", "tool": "angle", "degrees": degrees})
 	case "move":
 		if len(rest) < 2 {
-			fmt.Fprintln(stderr, "usage: divebar cu move <x> <y> [speed]")
+			fmt.Fprintln(stderr, "usage: divebar cu move <x> <y> [--relative]")
 			return 2
 		}
 		req := map[string]any{"name": "move", "tool": "move", "x": atoi(rest[0]), "y": atoi(rest[1])}
-		if len(rest) > 2 {
-			req["speed"] = atoi(rest[2])
+		for _, a := range rest[2:] {
+			if a == "--relative" || a == "relative" {
+				req["relative"] = true
+			}
 		}
 		return cuAct(client, base, stdout, stderr, req)
 	case "hotkey":

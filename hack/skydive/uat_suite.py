@@ -47,7 +47,7 @@ STALE = [
     ("s_stop", {"type": "computer.stop"}),
     ("s_click_double", {"type": "computer.click", "x": 500, "y": 500, "button": "left", "count": 2}),
     # statically inferred from binary CodingKeys (candidate payloads; stale = wire-valid)
-    ("s_move", {"type": "computer.move", "x": 500, "y": 300, "absolute": True}),
+    ("s_move", {"type": "computer.move", "x": {"absolute": 500}, "y": {"absolute": 300}}),
     ("s_hotkey", {"type": "computer.hotkey", "name": "spotlight"}),
     ("s_polyline", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "style": {"color": "#ff3b30", "width": 6}, "drawing_id": "PL1"}),
     ("s_canvas", {"type": "computer.canvas", "canvas_id": "c1", "title": "Scratch", "origin": [100, 100], "size": [400, 300]}),
@@ -61,61 +61,6 @@ NEG = [
 # hangup ends the app's turn/session even when stale, so it must be the very
 # last command; it may close the session gracefully instead of returning a result.
 HANGUP = [("s_hangup", {"type": "computer.hangup"})]
-# Informational probe variants for schemas not yet pinned down. They are queued
-# as stale commands and reported under report["probes"] without affecting exit.
-PROBES = [
-    ("p_move_at", {"type": "computer.move", "at": [500, 300]}),
-    ("p_move_to", {"type": "computer.move", "to": [500, 300]}),
-    ("p_move_origin", {"type": "computer.move", "origin": [500, 300]}),
-    ("p_move_center", {"type": "computer.move", "center": [500, 300]}),
-    ("p_move_xy_speed", {"type": "computer.move", "x": 500, "y": 300, "speed": 800}),
-    ("p_move_xy_str", {"type": "computer.move", "x": "500", "y": "300"}),
-    ("p_move_xy_rel", {"type": "computer.move", "x": 500, "y": 300, "relative": True}),
-    ("p_move_rel_pt", {"type": "computer.move", "relative": [500, 300]}),
-    ("p_move_abs_pt", {"type": "computer.move", "absolute": [500, 300]}),
-    ("p_move_fromto", {"type": "computer.move", "from": [100, 100], "to": [500, 300]}),
-    ("p_move_points", {"type": "computer.move", "points": [[500, 300]]}),
-    ("p_move_xy_abs_speed", {"type": "computer.move", "x": 500, "y": 300, "absolute": True, "speed": 800}),
-    ("p_move_xy_both", {"type": "computer.move", "x": 500, "y": 300, "absolute": True, "relative": False}),
-    ("p_move_xy_ms", {"type": "computer.move", "x": 500, "y": 300, "ms": 100}),
-    ("p_move_xy_button", {"type": "computer.move", "x": 500, "y": 300, "button": "left"}),
-    ("p_move_points_str", {"type": "computer.move", "points": ["500,300"]}),
-    ("p_move_points_str2", {"type": "computer.move", "points": ["500,300", "500,300"]}),
-    ("p_move_xy_plus", {"type": "computer.move", "x": "+10", "y": "-5"}),
-    ("p_move_abs_at", {"type": "computer.move", "absolute": True, "at": [500, 300]}),
-    ("p_move_abs_to", {"type": "computer.move", "absolute": True, "to": [500, 300]}),
-    ("p_move_from_only", {"type": "computer.move", "from": [500, 300]}),
-    ("p_move_xy_fromto", {"type": "computer.move", "x": 500, "y": 300, "from": [100, 100], "to": [500, 300]}),
-    ("p_move_at_obj", {"type": "computer.move", "at": {"x": 500, "y": 300}}),
-    ("p_move_origin_obj", {"type": "computer.move", "origin": {"x": 500, "y": 300}}),
-    ("p_move_xy_abs_false", {"type": "computer.move", "x": 500, "y": 300, "absolute": False}),
-    ("p_move_to_speed", {"type": "computer.move", "to": [500, 300], "speed": 800}),
-    ("p_move_fromto_speed", {"type": "computer.move", "from": [100, 100], "to": [500, 300], "speed": 800}),
-    ("p_move_flat_point", {"type": "computer.move", "points": [500, 300]}),
-    ("p_move_xy_abs_points", {"type": "computer.move", "points": [[500, 300]], "absolute": True}),
-    ("p_move_fromto_abs", {"type": "computer.move", "from": [100, 100], "to": [500, 300], "absolute": True}),
-    ("p_move_x_y_abs_rel", {"type": "computer.move", "x": 500, "y": 300, "absolute": True, "relative": True}),
-    # binary nested-coordinate decoder: x/y are objects with absolute/relative keys
-    ("p_move_xobj_abs", {"type": "computer.move", "x": {"absolute": 500}, "y": {"absolute": 300}}),
-    ("p_move_xobj_rel", {"type": "computer.move", "x": {"relative": 10}, "y": {"relative": -5}}),
-    ("p_move_xobj_both", {"type": "computer.move", "x": {"absolute": 500, "relative": 0}, "y": {"absolute": 300, "relative": 0}}),
-    ("p_move_xobj_absrel", {"type": "computer.move", "x": {"absolute": 500, "relative": 10}, "y": {"absolute": 300, "relative": 10}}),
-    ("p_move_xobj_y_num", {"type": "computer.move", "x": {"absolute": 500}, "y": 300}),
-    ("p_move_xobj_rel_abs", {"type": "computer.move", "x": {"relative": 10, "absolute": 500}, "y": {"relative": -5, "absolute": 300}}),
-    ("p_poly_str_did", {"type": "computer.polyline", "points": ["100,100", "200,200"], "drawing_id": "PL1"}),
-    ("p_poly_arr_did", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "drawing_id": "PL1"}),
-    ("p_poly_arr_style", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "style": {"color": "#ff3b30", "width": 6}, "drawing_id": "PL1"}),
-    ("p_poly_flat", {"type": "computer.polyline", "points": [[100, 100], [200, 200]], "color": "#ff3b30", "width": 6, "drawing_id": "PL1"}),
-    ("p_poly_fromto", {"type": "computer.polyline", "from": [100, 100], "to": [200, 200], "drawing_id": "PL1"}),
-    ("p_canvas_id", {"type": "computer.canvas", "canvas_id": "c1"}),
-    ("p_canvas_title", {"type": "computer.canvas", "title": "Scratch"}),
-    ("p_canvas_origin_size", {"type": "computer.canvas", "canvas_id": "c1", "title": "Scratch", "origin": [100, 100], "size": [400, 300]}),
-    ("p_canvas_action", {"type": "computer.canvas", "action": "open", "canvas_id": "c1", "title": "Scratch", "origin": [100, 100]}),
-    ("p_canvas_points", {"type": "computer.canvas", "canvas_id": "c1", "points": [[100, 100], [400, 300]]}),
-    ("p_canvas_xy", {"type": "computer.canvas", "canvas_id": "c1", "title": "Scratch", "x": 100, "y": 100, "width": 400, "height": 300}),
-]
-
-
 def post(path, obj):
     req = urllib.request.Request(ADMIN + path, data=json.dumps(obj).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -178,7 +123,6 @@ def main():
 
     cmds = ([{"name": n, "command": c, "stale": False} for n, c in FRESH] +
             [{"name": n, "command": c, "stale": True} for n, c in STALE] +
-            [{"name": n, "command": c, "stale": True} for n, c in PROBES] +
             [{"name": n, "command": c, "stale": n != "n_ink_bad"} for n, c, _ in NEG] +
             [{"name": n, "command": c, "stale": True} for n, c in HANGUP])
     post("/queue", {"answer": "Suite complete.", "commands": cmds})
@@ -218,7 +162,6 @@ def main():
         st_any = any(statuses(n)[0] or statuses(n)[1] for n, _ in FRESH)
         if st_any and all(statuses(n)[0] or statuses(n)[1] for n, _ in FRESH) and \
            all(statuses(n)[0] or statuses(n)[1] for n, _ in STALE) and \
-           all(statuses(n)[0] or statuses(n)[1] for n, _ in PROBES) and \
            all(statuses(n)[0] or statuses(n)[1] for n, _, _ in NEG):
             break
         if not st_any and time.time() - t > 5:
@@ -252,14 +195,6 @@ def main():
         invalid = any("invalid_command" in v for v in vals) or any("Invalid Skydive command" in e for e in er)
         good = (not invalid) and (any("stale_context" in v for v in vals) or (not vals and not er))
         record(name, good, {"statuses": vals[:3], "errors": [e[:140] for e in er[:2]]})
-    report["probes"] = []
-    for name, cmd in PROBES:
-        st, er = statuses(name)
-        vals = list(st.values())
-        probe = {"name": name, "statuses": vals[:3], "errors": [e[:140] for e in er[:2]]}
-        report["probes"].append(probe)
-        print("PROBE " + name + " :: " + str(probe)[:150])
-
     report["when"] = time.strftime("%Y-%m-%d %H:%M:%S")
     report["elapsed_s"] = round(time.time() - t0, 1)
     out = os.path.join(D, "uat_report.json")

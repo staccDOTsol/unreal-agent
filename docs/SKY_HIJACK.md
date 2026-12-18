@@ -120,8 +120,7 @@ WebRTC peer, and drives the app's data channel protocol directly.
     (executor env errors ok), confirm.cancel, canvas.list, inspect (inspection_pending ok)
   - stale wire-valid (25) + hangup tail (1): press(char/key), click, double click (count:2),
     text, styled ink, rect, sleep, wait, scroll, drag, angle, label, fill, box, line,
-    platter, circle, arc, release, stop, plus statically inferred move/hotkey/polyline/canvas
-    candidates; `hangup` runs last because it ends the app turn/session even when stale
+    platter, circle, arc, release, stop, plus move (nested x/y coords), hotkey, polyline, canvas; `hangup` runs last because it ends the app turn/session even when stale
   - negatives (3): bare rect/ink -> invalid_command; ink size 16 -> "Invalid pen size"
 - assertions over dc/engine logs + reports -> uat_report.json (last live run before the
   wire-matrix expansion: 22/22; the suite now defines 40 checks).
@@ -153,9 +152,7 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
   type literal text, press key, draw ink shapes/text, ink, erase/clear, inspect,
   sleep, scroll, drag, label, fill, angle, release, stop, hangup, canvaslist,
   confirmcancel, wait, task.activate/dismiss/finish, move, hotkey, polyline, canvas,
-  done. `divebar cu click X Y double`
-  sends `count:2`; UAT includes a stale-validity check for that payload (alongside the
-  validated single-click payload) so the next live run confirms it.
+  done. `divebar cu click X Y double` sends `count:2` (live-verified wire-valid).
 
 ## Validated wire payloads (fuzz round 2, stale_context = wire-valid)
 - scroll: `{"type":"computer.scroll","dy":10,"dx":0}` (both dy & dx required; optional at/absolute/relative/ms/from).
@@ -163,19 +160,20 @@ model-driven observe→decide→act loop (explicitly disabled with `SKY_AGENT_OF
 - angle: `{"type":"computer.angle","degrees":30}` (optional center/radius).
 - label: `{"type":"computer.label","at":[100,100],"text":"hi"}` (optional style{color,width}).
 - fill: from/to (+drawing_id/style); box/line/platter/circle(center+radius)/arc(center+radius+start_degrees+end_degrees) valid.
-- statically inferred from binary CodingKeys and wired as candidates (UAT checks included, live
-  confirmation pending): move `{x,y,absolute[,speed]}`, hotkey `{name}` (symbolic names),
-  polyline `{points,style,drawing_id}`, canvas `{canvas_id,title,origin,action?}`.
+- live-verified beyond the original matrix: move `{x:{absolute:n},y:{absolute:n}}` or
+  `{x:{relative:n},y:{relative:n}}`, hotkey `{name}` (symbolic names), click `count:2`,
+  polyline `{points:[[x,y],...],style,drawing_id}`, canvas `{canvas_id,title,origin:[x,y],size:[w,h]}`.
 
 ## Full command grammar from the app binary (coverage map)
 
 Strings in `Skydive.app/Contents/MacOS/Skydive` (26.1214.1002552) expose the app's
 text-command grammar and error constraints. Use this as the checklist for the
-statically inferred / candidate payloads:
+remaining command grammar (now live-verified):
 
 - move: text `move X,Y [SPEED]` / `moveX,Y`; two finite coords inside the picture,
   `+`/`-` for relative offsets; speed finite ≥ 1 desktop pt/s; "Mouse move must end
-  within a display." Wired candidate: `{x,y,absolute:true[,speed]}`.
+  within a display." Live-verified JSON: `{"x":{"absolute":500},"y":{"absolute":300}}`
+  (or `{"x":{"relative":10},"y":{"relative":-5}}`).
 - hotkey: symbolic hotkeys with names `spotlight_window`, `next_input_source`,
   `previous_input_source`, `toggle_voice_over`, `focus_status_items`,
   `toggle_dock_autohide`, `character_viewer`, `application_windows`,
@@ -186,14 +184,14 @@ statically inferred / candidate payloads:
   `focus_toolbar`, `toggle_zoom`, `zoom_in`, `zoom_out`, `invert_screen`, `screenshot`,
   `mission_control`, `show_desktop`, `spotlight`, `look_up_word`, `space_left`,
   `space_right`, `help`. Requires `release` before symbolic hotkeys when keys/buttons
-  held; symbolic hotkeys must be enabled in Settings. Wired candidate: `{"name":"<symbolic>"}`.
+  held; symbolic hotkeys must be enabled in Settings. Live-verified: `{"name":"<symbolic>"}`.
 - polyline: `polyline X1,Y1 X2,Y2 ... [COLOR] [stroke COLOR] [width N] [id NAME]`;
-  at least two different points; invalid -> "Invalid Skydive polyline." Wired candidate:
-  `{points, style, drawing_id}`.
+  at least two different points; invalid -> "Invalid Skydive polyline." Live-verified:
+  `{points:[[x,y],...], style:{color,width}, drawing_id}` (nested arrays, not "x,y" strings).
 - canvas: `canvas` command + bare `canvas.list`; canvases have `canvas_id`, `title`,
   `origin`; max 32 canvases ("too_many_canvases"); drawings may be ambiguous across
-  desktop and canvas unless unique `drawing_id`. Wired candidate:
-  `{canvas_id, title, origin, action?}`.
+  desktop and canvas unless unique `drawing_id`. Live-verified:
+  `{canvas_id, title, origin:[x,y], size:[w,h]}` (size is required).
 - confirm / review: `confirm MILLISECONDS X,Y` with positive duration and absolute
   picture coordinates; `confirm.cancel` bare; pending review blocks other commands.
 - ink extras: tool `bg` (`bg on [COLOR]`, `bg off`), `selection` clipboard

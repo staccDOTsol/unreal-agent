@@ -28,7 +28,8 @@ func TestCUCommandsBuildExpectedShorthand(t *testing.T) {
 		args []string
 		want map[string]any
 	}{
-		{[]string{"move", "10", "20", "800"}, map[string]any{"tool": "move", "x": float64(10), "y": float64(20), "speed": float64(800)}},
+		{[]string{"move", "10", "20"}, map[string]any{"tool": "move", "x": float64(10), "y": float64(20)}},
+		{[]string{"move", "10", "-5", "--relative"}, map[string]any{"tool": "move", "x": float64(10), "y": float64(-5), "relative": true}},
 		{[]string{"hotkey", "spotlight"}, map[string]any{"tool": "hotkey", "key": "spotlight"}},
 		{[]string{"polyline", "1,1", "2,2", "3,3", "red"}, map[string]any{"tool": "polyline", "color": "red"}},
 		{[]string{"canvas", "c1", "Scratch", "pad"}, map[string]any{"tool": "canvas", "canvas_id": "c1", "title": "Scratch pad"}},
@@ -51,7 +52,7 @@ func TestCUCommandsBuildExpectedShorthand(t *testing.T) {
 			}
 		}
 	}
-	if pts, ok := got[2]["points"].([]any); !ok || len(pts) != 3 {
-		t.Errorf("polyline points = %#v", got[2]["points"])
+	if pts, ok := got[3]["points"].([]any); !ok || len(pts) != 3 {
+		t.Errorf("polyline points = %#v", got[3]["points"])
 	}
 }

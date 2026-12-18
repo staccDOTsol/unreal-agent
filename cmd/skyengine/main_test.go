@@ -184,14 +184,15 @@ func TestActionToCommandFullWireAlphabet(t *testing.T) {
 
 	move, _ := actionToCommand("move", map[string]any{"x": float64(500), "y": float64(300)}, 1024, 660)
 	mm := move.(map[string]any)
-	if mm["x"] != 500 || mm["y"] != 300 || mm["absolute"] != true {
+	xObj, _ := mm["x"].(map[string]any)
+	yObj, _ := mm["y"].(map[string]any)
+	if xObj["absolute"] != 500 || yObj["absolute"] != 300 {
 		t.Fatalf("move payload = %#v", mm)
 	}
-	if _, ok := mm["speed"]; ok {
-		t.Fatalf("move without speed should omit it: %#v", mm)
-	}
-	if move, _ := actionToCommand("move", map[string]any{"x": float64(500), "y": float64(300), "speed": float64(800)}, 1024, 660); move.(map[string]any)["speed"] != 800 {
-		t.Fatalf("move speed = %#v", move)
+	relMove, _ := actionToCommand("move", map[string]any{"x": float64(10), "y": float64(-5), "relative": true}, 1024, 660)
+	rm := relMove.(map[string]any)
+	if rm["x"].(map[string]any)["relative"] != 10 || rm["y"].(map[string]any)["relative"] != -5 {
+		t.Fatalf("relative move payload = %#v", rm)
 	}
 	if cmd, _ := actionToCommand("hotkey", map[string]any{"key": "not_a_hotkey"}, 1024, 660); cmd != nil {
 		t.Fatalf("unknown hotkey should be rejected: %#v", cmd)
