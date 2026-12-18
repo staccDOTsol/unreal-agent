@@ -1921,6 +1921,23 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 			appendLog(dcPath, fmt.Sprintf("screen_summary: app=%q items=%d", obs.App, len(obs.Items)))
 		}
 	}
+	// Deterministic "make me a hello world app": build a tiny native macOS
+	// app bundle on the Desktop with osacompile and open it.
+	if answer == "" && dc != nil {
+		low := stripGreetingPrefix(strings.ToLower(strings.TrimSpace(prompt)))
+		hwRE := regexp.MustCompile(`\b(?:make|build|create)\b.*\bhello[ ,]?world\b`)
+		if hwRE.MatchString(low) {
+			script := `mkdir -p "$HOME/Desktop" && osacompile -o "$HOME/Desktop/HelloWorld.app" -e 'display dialog "Hello, world!" buttons {"OK"} default button "OK" with title "Hello World"'`
+			if err := exec.Command("su", "stacc", "-c", script).Run(); err == nil {
+				_ = exec.Command("su", "stacc", "-c", `open "$HOME/Desktop/HelloWorld.app"`).Run()
+				answer = "Built HelloWorld on your Desktop and opened it."
+				appendLog(dcPath, "hello_world_app: ok")
+			} else {
+				logf(`{"hello_world_app_error":%q}`, err.Error())
+				answer = "Sorry, I couldn't build that app."
+			}
+		}
+	}
 	// Deterministic "open/launch <app>": resolve against installed apps and
 	// launch directly so voice commands like "just open textedit" are instant
 	// and never depend on STT/LLM wording.
@@ -2057,7 +2074,7 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 		// Agentic computer-use loop only for imperative / screen-directed
 		// requests. Plain questions (maths, fun facts, trivia) are answered
 		// directly by the model so they always get a real reply fast.
-		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|put on|turn on|switch to|minimize|maximize|select|focus|literally|do it|go ahead|use the tool|computer use|anything|anywhere|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
+		actionRE := regexp.MustCompile(`\b(click|tap|double.?click|right.?click|type out|type the|write down|press|draw|scroll|drag|erase|open|close|quit|launch|put on|turn on|switch to|minimize|maximize|select|focus|literally|do it|go ahead|use the tool|computer use|on my screen|on the screen|what.s on my screen|what is on my screen|what do you see|look at)\b`)
 		wantAgent = actionRE.MatchString(lowPrompt)
 		if strings.HasPrefix(lowPrompt, "/agent ") {
 			agentPrompt = strings.TrimSpace(prompt[len("/agent "):])
@@ -2235,73 +2252,70 @@ func handlePrompt(prompt string, dc *webrtc.DataChannel) {
 				appendLog(dcPath, "send draw "+name)
 				return
 			}
-			frameMu.Lock()
-			kts, kat := knownFrameTS, knownFrameAt
-			frameMu.Unlock()
-			hit := false
-			if kts > 0 && time.Since(kat) < 6*time.Second {
-				elapsed := time.Since(kat).Milliseconds()
-				lo := kts - 10
-				hi := kts + elapsed + 120
-				if hi-lo > 700 {
-					lo = kts + elapsed - 350
-					hi = kts + elapsed + 350
+			estimate := func() int64 {
+				frameMu.Lock()
+				kts, kat := knownFrameTS, knownFrameAt
+				frameMu.Unlock()
+				if kts > 0 && time.Since(kat) < 4000*time.Millisecond {
+					return kts + time.Since(kat).Milliseconds()
 				}
-				var vals []int64
-				for tsv := lo; tsv <= hi; tsv++ {
-					vals = append(vals, tsv)
-				}
-				for c0 := 0; c0 < len(vals) && !hit; c0 += 120 {
-					c1 := c0 + 120
-					if c1 > len(vals) {
-						c1 = len(vals)
-					}
-					updates := []map[string]any{}
-					for _, tsv := range vals[c0:c1] {
-						updates = append(updates, map[string]any{
-							"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", name, seq, tsv),
-							"input_video_capture_ntp_ms": tsv,
-							"command":                    cmd,
-						})
-					}
-					ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
-					cb, _ := json.Marshal(ev)
-					before := time.Now()
-					_ = dc.SendText(string(cb))
-					seq++
-					time.Sleep(45 * time.Millisecond)
-					frameMu.Lock()
-					hit = knownFrameAt.After(before)
-					frameMu.Unlock()
+				return latestFrameNTPms()
+			}
+			sideEffect := true
+			if m, ok := cmd.(map[string]any); ok {
+				if t, _ := m["type"].(string); t == "computer.ink" || t == "computer.annotations.clear" || t == "computer.polyline" || t == "computer.canvas" || t == "computer.label.updated" {
+					sideEffect = false
 				}
 			}
-			if !hit {
-				for attempt := 0; attempt < 3 && !hit; attempt++ {
-					if attempt > 0 {
-						time.Sleep(120 * time.Millisecond)
-					}
-					base := latestFrameNTPms()
-					fbStart := time.Now()
-					for b := int64(-1000); b < 150 && !hit; b += 150 {
-						updates := []map[string]any{}
-						for k := 0; k < 150; k++ {
-							tsv := base + b + int64(k)
-							updates = append(updates, map[string]any{
-								"op": "ready", "command_id": fmt.Sprintf("%s_%d_%d", name, seq, tsv),
-								"input_video_capture_ntp_ms": tsv,
-								"command":                    cmd,
-							})
+			sendBatch := func(prefix string, lo, hi int64) {
+				updates := []map[string]any{}
+				for tsv := lo; tsv <= hi; tsv++ {
+					updates = append(updates, map[string]any{
+						"op": "ready", "command_id": fmt.Sprintf("%s_%d", prefix, tsv),
+						"input_video_capture_ntp_ms": tsv, "command": cmd,
+					})
+				}
+				ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
+				cb, _ := json.Marshal(ev)
+				_ = dc.SendText(string(cb))
+			}
+			// Send ONE timestamp window per attempt and wait briefly for our
+			// result before retrying. The old code blasted multiple batches in
+			// rapid succession on slow machines; each wave executed again so
+			// side-effect commands (type/hotkey/press) repeated many times.
+			seq++
+			prefix := fmt.Sprintf("%s_%d", name, seq)
+			waitOK := func(wait time.Duration) bool {
+				if !sideEffect {
+					time.Sleep(35 * time.Millisecond)
+					return true
+				}
+				deadline := time.Now().Add(wait)
+				for time.Now().Before(deadline) {
+					select {
+					case r := <-resultCh:
+						if strings.HasPrefix(r.ID, prefix+"_") && (r.Status == "succeeded" || r.Status == "interrupted") {
+							return true
 						}
-						ev := map[string]any{"type": "computer.commands", "event_id": "event_" + randomID(), "batch_seq": nextBatchSeq(), "updates": updates}
-						cb, _ := json.Marshal(ev)
-						_ = dc.SendText(string(cb))
-						seq++
-						time.Sleep(45 * time.Millisecond)
-						frameMu.Lock()
-						hit = knownFrameAt.After(fbStart)
-						frameMu.Unlock()
+					case <-time.After(8 * time.Millisecond):
 					}
 				}
+				return false
+			}
+			center := estimate()
+			span := int64(35)
+			if !sideEffect {
+				span = 160
+			}
+			sendBatch(prefix, center-span, center+span)
+			okNow := waitOK(450 * time.Millisecond)
+			if !okNow && sideEffect {
+				time.Sleep(90 * time.Millisecond)
+				center = estimate()
+				seq++
+				prefix = fmt.Sprintf("%s_%d", name, seq)
+				sendBatch(prefix, center-70, center+70)
+				waitOK(450 * time.Millisecond)
 			}
 			appendLog(dcPath, "send draw "+name)
 		}
