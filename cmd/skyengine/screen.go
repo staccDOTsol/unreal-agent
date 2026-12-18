@@ -116,29 +116,38 @@ func screenFrameFromVideo(path string) bool {
 		return false
 	}
 	src := "/tmp/sky_h264.annexb"
-	if err := os.WriteFile(src, buf, 0o600); err != nil {
+	if err := os.WriteFile(src, buf, 0o644); err != nil {
 		return false
 	}
 	_ = os.Remove(path)
 	// decode all frames, overwriting the same PNG so the LAST (freshest)
-	// frame is what remains on disk.
-	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-fflags", "nobuffer",
+	// frame is what remains on disk. (Do NOT pass -fflags nobuffer: it makes
+	// ffmpeg emit zero frames for this stream.)
+	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error",
 		"-f", "h264", "-i", src, "-vf", "scale=1600:-2", "-update", "1", path)
+	var errBuf strings.Builder
+	cmd.Stderr = &errBuf
 	done := make(chan error, 1)
 	go func() { done <- cmd.Run() }()
 	select {
 	case err := <-done:
 		if err != nil {
+			logf(`{"screen_ffmpeg_error":%q,"bytes":%d}`, strings.TrimSpace(errBuf.String()), len(buf))
 			return false
 		}
-	case <-time.After(6 * time.Second):
+	case <-time.After(8 * time.Second):
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		logf(`{"screen_ffmpeg_timeout":true,"bytes":%d}`, len(buf))
 		return false
 	}
 	st, err := os.Stat(path)
-	return err == nil && st.Size() > 1000
+	ok := err == nil && st.Size() > 1000
+	if !ok {
+		logf(`{"screen_frame_missing":true,"bytes":%d,"stderr":%q}`, len(buf), strings.TrimSpace(errBuf.String()))
+	}
+	return ok
 }
 
 func summarizeObs(obs screenObs) string {
