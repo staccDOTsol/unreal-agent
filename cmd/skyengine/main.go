@@ -2649,7 +2649,9 @@ func decodeOggToWav(ogg []byte) (string, error) {
 	if err := os.WriteFile(oggPath, ogg, 0o600); err != nil {
 		return "", err
 	}
-	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "highpass=f=80,lowpass=f=7500,dynaudnorm=f=150:g=15,apad=pad_dur=0.2", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "highpass=f=80,lowpass=f=7500,dynaudnorm=f=150:g=15,apad=pad_dur=0.2", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		os.RemoveAll(dir)
 		return "", fmt.Errorf("ffmpeg: %v %s", err, strings.TrimSpace(string(out)))
@@ -3057,7 +3059,9 @@ func vadRMS(pkts [][]byte) (int, error) {
 	if err := os.WriteFile(oggPath, ogg, 0o600); err != nil {
 		return 0, err
 	}
-	if out, err := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "highpass=f=120,lowpass=f=4500", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath).CombinedOutput(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "ffmpeg", "-y", "-loglevel", "error", "-i", oggPath, "-af", "highpass=f=120,lowpass=f=4500", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath).CombinedOutput(); err != nil {
 		return 0, fmt.Errorf("ffmpeg vad: %v %s", err, strings.TrimSpace(string(out)))
 	}
 	wav, err := os.ReadFile(wavPath)
