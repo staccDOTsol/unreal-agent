@@ -376,3 +376,18 @@ func TestExtractActionJSONDSML(t *testing.T) {
 		t.Fatalf("DSML numeric parse failed: %#v", act2)
 	}
 }
+
+func TestChooseSTT(t *testing.T) {
+	if tx, src := chooseSTT("Hello there", true, "Hello dare", true); tx != "Hello there" || src != "whisper-server" {
+		t.Fatalf("whisper preferred: %q %q", tx, src)
+	}
+	if tx, src := chooseSTT("", true, "One seven plus seven", true); tx != "One seven plus seven" || src != "nemotron" {
+		t.Fatalf("nemotron fallback: %q %q", tx, src)
+	}
+	if tx, src := chooseSTT("", false, "hi", true); tx != "hi" || src != "nemotron" {
+		t.Fatalf("server-down fallback: %q %q", tx, src)
+	}
+	if tx, _ := chooseSTT(" ", true, " ", true); tx != "" {
+		t.Fatalf("empty expected, got %q", tx)
+	}
+}

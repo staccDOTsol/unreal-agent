@@ -3378,6 +3378,18 @@ func isNonSpeechText(text string) bool {
 	return strings.HasPrefix(t, "(") || strings.HasPrefix(t, "[") || strings.HasPrefix(t, "*")
 }
 
+// chooseSTT prefers the stronger whisper-server transcript and falls back to
+// the fast Nemotron transcript when whisper is unavailable or returned nothing.
+func chooseSTT(wsText string, wsOK bool, localText string, localOK bool) (string, string) {
+	if wsOK && strings.TrimSpace(wsText) != "" {
+		return strings.TrimSpace(wsText), "whisper-server"
+	}
+	if localOK && strings.TrimSpace(localText) != "" {
+		return strings.TrimSpace(localText), "nemotron"
+	}
+	return "", ""
+}
+
 func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 	if len(pkts) < 15 {
 		return
@@ -3402,24 +3414,43 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 		return
 	}
 	t0 := time.Now()
-	var text string
-	if mt, ok := mlxSTTWav(wav); ok {
-		text = strings.TrimSpace(mt)
-		if text == "" && rms >= 130 {
-			if pt, pok := mlxSTTWavPeer(wav); pok && strings.TrimSpace(pt) != "" {
-				text = strings.TrimSpace(pt)
-				logf(`{"stt_fallback":"peer","text":%q}`, text)
-			} else {
-				text = strings.TrimSpace(whisperCLIWav(wav))
-				if text != "" {
-					logf(`{"stt_fallback":"whisper","text":%q}`, text)
-				}
-			}
+	// Run the persistent whisper-server (large-v3-turbo, stronger accuracy) in
+	// parallel with Nemotron; prefer whisper when it returns text, fall back to
+	// Nemotron instantly if whisper is unavailable/noisy.
+	type sttReply struct {
+		text string
+		ok   bool
+	}
+	wsCh := make(chan sttReply, 1)
+	go func() {
+		wt, wok := whisperServerWav(wav)
+		wsCh <- sttReply{text: wt, ok: wok}
+	}()
+	localText, localOK := mlxSTTWav(wav)
+	wsText, wsOK := "", false
+	select {
+	case r := <-wsCh:
+		wsText, wsOK = r.text, r.ok
+	case <-time.After(2500 * time.Millisecond):
+	}
+	text, src := chooseSTT(wsText, wsOK, localText, localOK)
+	if text == "" && rms >= 130 {
+		if pt, pok := mlxSTTWavPeer(wav); pok && strings.TrimSpace(pt) != "" {
+			text = strings.TrimSpace(pt)
+			src = "peer"
+		} else if !wsOK {
+			text = strings.TrimSpace(whisperCLIWav(wav))
+			src = "whisper-cli"
 		}
-	} else {
-		text = strings.TrimSpace(whisperCLIWav(wav))
 	}
 	sttMs := time.Since(t0).Milliseconds()
+	if src == "whisper-server" && strings.TrimSpace(localText) != "" && strings.TrimSpace(localText) != text {
+		logf(`{"stt_alt":"nemotron","text":%q}`, strings.TrimSpace(localText))
+	}
+	if src == "" {
+		src = "none"
+	}
+	_ = src
 	text = normalizeTranscript(text)
 	if isNonSpeechText(text) {
 		logf(`{"mic_stt_empty":true,"rms":%d,"pkts":%d,"stt_ms":%d}`, rms, len(pkts), sttMs)
@@ -3456,7 +3487,7 @@ func processUtterance(pkts [][]byte, durMs int64, allowWaitDC bool) {
 		}
 		waited = dc != nil
 	}
-	logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d,"waited_dc":%v}`, text, rms, sttMs, len(pkts), waited)
+	logf(`{"stt":%q,"rms":%d,"stt_ms":%d,"pkts":%d,"waited_dc":%v,"src":%q}`, text, rms, sttMs, len(pkts), waited, src)
 	micMu.Lock()
 	wasBarge := ttsBusy || time.Now().Before(ttsUntil)
 	micBusy = false
