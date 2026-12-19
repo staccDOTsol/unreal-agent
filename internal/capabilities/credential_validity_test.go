@@ -78,6 +78,24 @@ func TestDetectGrokRejectsExpiredOAuthAndJWT(t *testing.T) {
 	}
 }
 
+func TestDetectGrokAcceptsCursorSessionKey(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".grok"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(map[string]any{"cursor::session": map[string]any{
+		"auth_mode": "oidc", "email": nil, "expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		"key": makeCredJWT(map[string]any{"exp": time.Now().Add(24 * time.Hour).Unix()}),
+	}})
+	if err := os.WriteFile(filepath.Join(home, ".grok", "auth.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info := detectGrok(home)
+	if !info.Configured || info.Plan != "xAI" || info.Detail["expired"] == "true" {
+		t.Fatalf("cursor::session grok auth should be accepted: %+v", info)
+	}
+}
+
 func TestDetectCodexRejectsExpiredTokensAndSubscription(t *testing.T) {
 	home := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o700); err != nil {

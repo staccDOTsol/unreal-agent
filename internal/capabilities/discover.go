@@ -382,9 +382,21 @@ func detectGrok(home string) AuthInfo {
 		return AuthInfo{}
 	}
 	keys := make([]string, 0, len(auth))
-	for key := range auth {
+	for key, raw := range auth {
 		if strings.HasPrefix(key, "https://auth.x.ai") {
 			keys = append(keys, key)
+			continue
+		}
+		// Newer grok builds store the session under keys such as
+		// "cursor::session" (OIDC issued by cursor.com) instead of the old
+		// https://auth.x.ai key prefix. Accept any auth-shaped session entry.
+		if m, ok := raw.(map[string]any); ok {
+			for _, field := range []string{"key", "refresh_token", "auth_mode", "expires_at"} {
+				if strField(m, field) != "" {
+					keys = append(keys, key)
+					break
+				}
+			}
 		}
 	}
 	sort.Strings(keys)
