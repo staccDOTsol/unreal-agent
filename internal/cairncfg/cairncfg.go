@@ -4,6 +4,7 @@
 package cairncfg
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,11 @@ import (
 
 	"github.com/unreallabsai/unreal-agent/internal/settings"
 )
+
+// dispatchDynamicMarker marks dispatch.yaml files generated from the live
+// capability/plan topology; Sync preserves these instead of reverting to the
+// static pi-only layout.
+const dispatchDynamicMarker = "managed-by: divebar-capabilities"
 
 type Runtime struct {
 	StateDir      string
@@ -55,8 +61,10 @@ func Sync(home string, cfg settings.Settings) (Runtime, error) {
 	if err := writePiConfig(rt.PiDir, cfg); err != nil {
 		return rt, err
 	}
-	if err := os.WriteFile(rt.DispatchPath, []byte(dispatchYAML(rt, cfg)), 0o644); err != nil {
-		return rt, err
+	if existing, err := os.ReadFile(rt.DispatchPath); err != nil || !bytes.Contains(existing, []byte(dispatchDynamicMarker)) {
+		if err := os.WriteFile(rt.DispatchPath, []byte(dispatchYAML(rt, cfg)), 0o644); err != nil {
+			return rt, err
+		}
 	}
 	return rt, nil
 }

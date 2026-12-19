@@ -1,16 +1,27 @@
 from __future__ import annotations
 
-from cairn.dispatcher.workers.adapters import ClaudeCodeDriver, CodexDriver, MockDriver, PiDriver
+from cairn.dispatcher.workers.adapters import (
+    ClaudeCodeDriver,
+    CodexDriver,
+    GrokDriver,
+    LocalModelDriver,
+    MockDriver,
+    PiDriver,
+)
 from cairn.dispatcher.workers.base import WorkerDriver
 
 
 _CLAUDE = ClaudeCodeDriver()
+_GROK = GrokDriver()
+_LOCAL = LocalModelDriver()
 _MOCK = MockDriver()
 
 DRIVERS: dict[str, WorkerDriver] = {
     "claudecode": _CLAUDE,
     "codex": CodexDriver(),
     "pi": PiDriver(),
+    "grok": _GROK,
+    "local": _LOCAL,
     "mock": _MOCK,
 }
 
@@ -20,6 +31,8 @@ LOCAL_DRIVERS: dict[str, WorkerDriver] = {
     "claudecode": _CLAUDE,
     "codex": CodexDriver(local=True),
     "pi": PiDriver(local=True),
+    "grok": _GROK,
+    "local": _LOCAL,
     "mock": _MOCK,
 }
 

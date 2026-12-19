@@ -80,6 +80,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return preflightCommand(home, args, stdout, stderr)
 	case "topology", "topo":
 		return topologyCommand(home, args, stdout, stderr)
+	case "capabilities", "caps", "agents", "agent-cli", "agent-clis":
+		return capabilitiesCommand(home, args, stdin, stdout, stderr)
 	case "remoteink":
 		return remoteInkCommand(home, args, stdout, stderr)
 	case "cu":
@@ -140,6 +142,10 @@ func printHelp(w io.Writer) {
                                 skydive_dc_log skydive_binary skydive_restart
                                 screencontroller_port preflight_auto
   divebar model [id]      show or pin the model (/model works in chat too)
+  divebar capabilities    index agentic CLIs, manage multi-sub plans/usage, route roles
+  divebar agents          alias for capabilities
+  divebar capabilities wips sync --both --cairn
+                          reassign all current WIP subtasks across both Macs via Cairn blackboard
 
 Topology: every screen (physical, remote or virtual) is split into quadrants
 (default 4) and every quadrant is an independent async lane.
