@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Noti Hub</title>
+<style>
+:root{color-scheme:dark;font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;background:#101418;color:#eff3f4;--green:#aeef88;--dim:#adc0c8}
+*{box-sizing:border-box}body{margin:0;height:100vh;display:flex;flex-direction:column}
+header{padding:.9rem 1rem .7rem;border-bottom:1px solid #2b343d;background:#13191f;max-height:55vh;overflow:auto}
+.bar,.actions,.meta{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}
+.bar{justify-content:space-between;gap:.7rem}
+.actions{gap:3px}h1{display:flex;align-items:baseline;gap:.45rem;margin:0;font-size:1rem;font-weight:500;color:var(--dim)}
+strong{font-size:2.1rem;font-weight:740;font-variant-numeric:tabular-nums;letter-spacing:-.04em;color:var(--green);line-height:1}
+button{font:inherit;font-weight:600;background:#1e2831;border:1px solid #34424b;color:#eef1f4;min-width:2rem;border-radius:.48rem;cursor:pointer;padding:.32rem .48rem}
+button:hover{background:#314149}button:active{transform:scale(.94)}button:focus-visible{outline:2px solid var(--green)}
+button:disabled{opacity:.58;cursor:default}#read:enabled{background:var(--green);color:#13240f;border-color:var(--green)}
+#scale{min-width:3.7rem;font-size:.87rem;font-variant-numeric:tabular-nums}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr));gap:.4rem;margin-top:.85rem}
+.card{padding:.45rem .6rem;background:#1b242c;border-radius:.6rem;min-width:0}
+small,.meta,footer{font-size:.83rem;color:var(--dim)}
+.card b{display:block;font-size:1.08rem;margin-top:.14rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.card:first-child b{color:var(--green)}.warn,.card.warn b{color:#ffca73}
+main{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 1rem}
+article{position:relative;padding:.83rem 2.4rem .83rem 0;border-bottom:1px solid #2b343d;overflow-wrap:anywhere}
+.meta{font-weight:550}.meta:before{content:'';width:.45rem;height:.45rem;border-radius:50%;background:var(--green)}
+.warn .meta:before{background:#ffca73}.critical .meta:before{background:#ff847f}.critical h2{color:#ff9791}
+.read .meta:before{background:#51626b}.read h2{color:#a8b5bd}
+time{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:400}
+h2{font-size:1.12rem;margin:.27rem 0 0}p{margin:.15rem 0 0;white-space:pre-wrap;color:#c4d0d6}
+article button{position:absolute;right:0;top:.7rem;background:transparent;border-color:transparent;color:#beccd4;font-size:1.15rem}
+.count{background:#34434b;border-radius:1rem;padding:0 .36rem;color:#eef2f5}
+#empty{display:grid;text-align:center;align-content:center;height:100%;min-height:5rem;color:var(--dim);gap:.22rem}
+#empty b{font-size:1.2rem;color:#e0ede8}
+footer{display:flex;align-items:center;justify-content:space-between;gap:.3rem;flex-wrap:wrap;padding:.45rem 1rem;border-top:1px solid #2b343d}
+footer button{line-height:1.2;padding:.3rem .5rem}
+</style>
+</head>
+<body>
+<header>
+<div class="bar">
+<h1 aria-live="polite"><strong id="unread">0</strong> unread</h1>
+<div class="actions">
+<button id="minus" aria-label="Zoom out">−</button>
+<button id="scale" aria-label="Reset zoom">100%</button>
+<button id="plus" aria-label="Zoom in">+</button>
+<button id="read" disabled>Mark read</button>
+</div>
+</div>
+<div id="cards"></div>
+</header>
+<main id="list" aria-label="Notifications"></main>
+<footer><span id="status">Noti Hub</span><button id="refresh">Refresh</button></footer>
+<script>
+'use strict'
+const el = id => document.getElementById(id)
+const send = msg => window.webkit.messageHandlers.notiDesktop.postMessage(msg)
+let zoom = 1, lastList = null
+function applyZoom(value, save = true) {
+  zoom = Math.min(2, Math.max(.6, Math.round(value * 10) / 10))
+  document.documentElement.style.fontSize = (13 * zoom) + 'px'
+  el('scale').textContent = Math.round(zoom * 100) + '%'
+  el('minus').disabled = zoom <= .6
+  el('plus').disabled = zoom >= 2
+  if (save) send('zoom:' + zoom.toFixed(1))
+}
+function append(parent, tag, text, name) {
+  const node = document.createElement(tag)
+  if (text != null) node.textContent = text
+  if (name) node.className = name
+  parent.appendChild(node)
+  return node
+}
+function refreshRows(items) {
+  const key = JSON.stringify(items)
+  if (lastList === key) return
+  lastList = key
+  const list = el('list'), offset = list.scrollTop
+  const old = offset > 0 && Array.from(list.children).find(r => r.getBoundingClientRect().bottom > list.getBoundingClientRect().top)
+  const top = old && old.getBoundingClientRect().top
+  list.replaceChildren()
+  if (!items.length) {
+    const empty = append(list, 'div')
+    empty.id = 'empty'
+    append(empty, 'b', 'All clear')
+    append(empty, 'span', 'Local alerts will appear here.')
+  }
+  for (const item of items) {
+    const row = append(list, 'article', null, item.level + (item.read ? ' read' : ''))
+    row.id = 'event-' + item.id
+    const meta = append(row, 'div', null, 'meta')
+    append(meta, 'span', item.source)
+    if (item.count > 1) append(meta, 'span', '×' + item.count, 'count')
+    append(meta, 'time', new Date(item.ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}))
+    append(row, 'h2', item.title)
+    if (item.body) append(row, 'p', item.body)
+    const close = append(row, 'button', '×')
+    close.setAttribute('aria-label', 'Dismiss ' + item.title)
+    close.onclick = () => send('dismiss:' + item.id)
+  }
+  const next = old && el(old.id)
+  list.scrollTop = next ? list.scrollTop + next.getBoundingClientRect().top - top : offset
+}
+window.render = state => {
+  el('unread').textContent = state.unread
+  el('read').disabled = !state.unread
+  el('refresh').disabled = state.checking
+  el('refresh').textContent = state.checking ? 'Checking…' : 'Refresh'
+  el('status').textContent = 'v' + state.version + ' · ' + state.updated + (state.persistent ? ' · Saved locally' : ' · In memory')
+  if (zoom !== state.zoom) applyZoom(state.zoom, false)
+  el('cards').replaceChildren()
+  for (const metric of state.cards) {
+    const card = append(el('cards'), 'div', null, metric.warn ? 'card warn' : 'card')
+    append(card, 'small', metric.label)
+    append(card, 'b', metric.value)
+  }
+  refreshRows(Array.isArray(state.items) ? state.items : [])
+}
+el('minus').onclick = () => applyZoom(zoom - .1)
+el('plus').onclick = () => applyZoom(zoom + .1)
+el('scale').onclick = () => applyZoom(1)
+el('read').onclick = () => send('read')
+el('refresh').onclick = () => send('refresh')
+window.addEventListener('keydown', e => {
+  if (!e.metaKey || !['+', '=', '-', '0'].includes(e.key)) return
+  e.preventDefault()
+  applyZoom(e.key === '0' ? 1 : zoom + (e.key === '-' ? -.1 : .1))
+})
+send('ready')
+</script>
+</body>
+</html>
